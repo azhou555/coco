@@ -103,6 +103,23 @@ class TestTuiRunEntrypoint(unittest.TestCase):
         self.assertTrue(captured["on_event_is_callable"])
         self.assertIsInstance(captured["backend"], TUIQueueBackend)
 
+    def test_run_tui_returns_even_if_orchestrator_raises(self):
+        # If orchestrator.run blows up mid-task, the background thread must still post exit
+        # so app.run()/thread.join() (and cli.main()'s finally: memory.write_summary) are
+        # never blocked forever waiting on a task that already died.
+        with patch("coco.tui.orchestrator.run", side_effect=RuntimeError("boom")), \
+             patch("coco.tui.CocoApp.run"):
+            from coco.tui import run_tui
+            run_tui("do a thing", "/tmp/whatever", "fake-model")  # must return, not hang/raise
+
+    def test_handle_event_does_not_raise_when_app_is_not_running(self):
+        # A background orchestrator thread may deliver an event after the app has already
+        # exited (e.g. the user quit mid-task). call_from_thread raises RuntimeError in that
+        # case; handle_event must swallow it rather than letting it propagate out of the
+        # on_event callback and abort the orchestrator's background thread.
+        app = CocoApp()
+        app.handle_event("tool_call", name="read_file", args={"path": "x.py"}, result="ok")
+
 
 if __name__ == "__main__":
     unittest.main()

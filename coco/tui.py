@@ -39,18 +39,26 @@ class CocoApp(App):
         yield Static(id="prompt")
 
     def _run_orchestrator(self) -> None:
-        orchestrator.run(
-            self.task_description, self.sandbox_root, self.model_name,
-            memory=self.memory, on_event=self.handle_event,
-        )
         try:
-            self.call_from_thread(self.exit)
-        except RuntimeError:
-            pass  # app isn't running (e.g. App.run() patched out in tests)
+            orchestrator.run(
+                self.task_description, self.sandbox_root, self.model_name,
+                memory=self.memory, on_event=self.handle_event,
+            )
+        finally:
+            # Always post exit, whether the run succeeded, failed, or raised — otherwise
+            # app.run() (and run_tui's thread.join()/cli.main()'s memory.write_summary)
+            # would block forever on a failed task.
+            try:
+                self.call_from_thread(self.exit)
+            except RuntimeError:
+                pass  # app isn't running (e.g. App.run() patched out in tests)
 
     def handle_event(self, kind: str, **data) -> None:
         """Called from a background thread (Task 6) — marshals onto the UI thread."""
-        self.call_from_thread(self._apply_event, kind, data)
+        try:
+            self.call_from_thread(self._apply_event, kind, data)
+        except RuntimeError:
+            pass  # app has already exited (e.g. user quit); drop the event, nothing to update
 
     def _apply_event(self, kind: str, data: dict) -> None:
         """Same-thread event application. Safe to call directly in tests."""
