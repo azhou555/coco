@@ -49,7 +49,7 @@ def _read_plan(sandbox_root: str) -> list[dict] | None:
     return json.loads(blob)
 
 
-def run(task_description: str, sandbox_root: str, model_name: str, memory=None) -> None:
+def run(task_description: str, sandbox_root: str, model_name: str, memory=None, on_event=None) -> None:
     git_ops.ensure_repo(sandbox_root)
 
     steps = _read_plan(sandbox_root)
@@ -59,13 +59,19 @@ def run(task_description: str, sandbox_root: str, model_name: str, memory=None) 
         steps = _generate_plan(model_name, task_description)
         _write_plan(sandbox_root, steps)
         i = 0
+    if on_event is not None:
+        on_event("plan_ready", steps=steps)
 
     replans = 0
     while i < len(steps):
         step = steps[i]
         attempts = 0
         while True:
-            result = run_step(sandbox_root, model_name, step, memory=memory)
+            if on_event is not None:
+                on_event("step_start", index=i, step=step)
+            result = run_step(sandbox_root, model_name, step, memory=memory, on_event=on_event)
+            if on_event is not None:
+                on_event("step_result", index=i, result=result)
             if result["status"] == "pass":
                 i += 1
                 break
@@ -83,5 +89,7 @@ def run(task_description: str, sandbox_root: str, model_name: str, memory=None) 
             remaining_task = f"{task_description}\n\nRemaining work starting from: {step['step_description']}"
             steps = steps[:i] + _generate_plan(model_name, remaining_task)
             _write_plan(sandbox_root, steps)
+            if on_event is not None:
+                on_event("plan_ready", steps=steps)
             step = steps[i]
             attempts = 0

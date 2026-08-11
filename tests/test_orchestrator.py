@@ -123,5 +123,31 @@ class TestEscalation(unittest.TestCase):
             self.assertEqual(git_ops.completed_step_count(root), 0)
 
 
+class TestOrchestratorEvents(unittest.TestCase):
+    def test_on_event_fires_plan_ready_step_start_step_result(self):
+        events = []
+
+        def fake_generate_plan(model_name, task_description):
+            return [
+                {"step_description": "step one", "success_criteria": "true", "relevant_files": []},
+            ]
+
+        def fake_run_step(sandbox_root, model_name, step, memory=None, on_event=None):
+            return {"status": "pass", "files_touched": [], "test_output_summary": "", "notes": ""}
+
+        with tempfile.TemporaryDirectory() as root:
+            with patch("coco.orchestrator._generate_plan", side_effect=fake_generate_plan), \
+                 patch("coco.orchestrator.run_step", side_effect=fake_run_step):
+                orchestrator.run(
+                    "do a thing", root, "fake-model",
+                    on_event=lambda kind, **data: events.append((kind, data)),
+                )
+
+        kinds = [k for k, _ in events]
+        self.assertEqual(kinds, ["plan_ready", "step_start", "step_result"])
+        self.assertEqual(events[1][1]["index"], 0)
+        self.assertEqual(events[2][1]["result"]["status"], "pass")
+
+
 if __name__ == "__main__":
     unittest.main()
