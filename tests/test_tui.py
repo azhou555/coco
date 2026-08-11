@@ -1,5 +1,6 @@
 import threading
 import unittest
+from unittest.mock import patch
 
 from coco import queue
 from coco.tui import CocoApp, TUIQueueBackend
@@ -78,6 +79,29 @@ class TestTuiPromptRoundTrip(unittest.IsolatedAsyncioTestCase):
 
             with self.assertRaises(AssertionError):
                 app._show_direction_prompt("second prompt", threading.Event(), {})
+
+
+class TestTuiRunEntrypoint(unittest.TestCase):
+    def test_run_tui_starts_orchestrator_with_event_callback_and_installs_backend(self):
+        captured = {}
+
+        def fake_orchestrator_run(task_description, sandbox_root, model_name, memory=None, on_event=None):
+            captured["task_description"] = task_description
+            captured["sandbox_root"] = sandbox_root
+            captured["model_name"] = model_name
+            captured["on_event_is_callable"] = callable(on_event)
+            captured["backend"] = queue.get_backend()
+
+        with patch("coco.tui.orchestrator.run", side_effect=fake_orchestrator_run), \
+             patch("coco.tui.CocoApp.run"):
+            from coco.tui import run_tui
+            run_tui("do a thing", "/tmp/whatever", "fake-model")
+
+        self.assertEqual(captured["task_description"], "do a thing")
+        self.assertEqual(captured["sandbox_root"], "/tmp/whatever")
+        self.assertEqual(captured["model_name"], "fake-model")
+        self.assertTrue(captured["on_event_is_callable"])
+        self.assertIsInstance(captured["backend"], TUIQueueBackend)
 
 
 if __name__ == "__main__":

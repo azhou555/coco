@@ -6,6 +6,8 @@ import threading
 from textual.app import App, ComposeResult
 from textual.widgets import Static
 
+from . import orchestrator, queue
+
 PASS_COLOR = "#3f8f5c"
 CURRENT_COLOR = "#59a5ff"
 DIM_COLOR = "#2c303c"
@@ -21,8 +23,12 @@ class CocoApp(App):
     #prompt { padding: 1 2; height: auto; display: none; }
     """
 
-    def __init__(self):
+    def __init__(self, task_description=None, sandbox_root=None, model_name=None, memory=None):
         super().__init__()
+        self.task_description = task_description
+        self.sandbox_root = sandbox_root
+        self.model_name = model_name
+        self.memory = memory
         self.steps: list[dict] = []
         self.current_index: int = 0
         self._log_lines: list[str] = []
@@ -31,6 +37,16 @@ class CocoApp(App):
         yield Static(id="steps")
         yield Static(id="log")
         yield Static(id="prompt")
+
+    def _run_orchestrator(self) -> None:
+        orchestrator.run(
+            self.task_description, self.sandbox_root, self.model_name,
+            memory=self.memory, on_event=self.handle_event,
+        )
+        try:
+            self.call_from_thread(self.exit)
+        except RuntimeError:
+            pass  # app isn't running (e.g. App.run() patched out in tests)
 
     def handle_event(self, kind: str, **data) -> None:
         """Called from a background thread (Task 6) — marshals onto the UI thread."""
@@ -150,3 +166,12 @@ class TUIQueueBackend:
 
     def confirm_extend(self, command: str) -> bool:
         return self.app.ask_extend(command)
+
+
+def run_tui(task_description: str, sandbox_root: str, model_name: str, memory=None) -> None:
+    app = CocoApp(task_description, sandbox_root, model_name, memory)
+    queue.set_backend(TUIQueueBackend(app))
+    thread = threading.Thread(target=app._run_orchestrator, daemon=True)
+    thread.start()
+    app.run()
+    thread.join()

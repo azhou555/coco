@@ -19,6 +19,18 @@ class TestCli(unittest.TestCase):
         self.assertEqual(sandbox_root, root)
         self.assertEqual(model_name, cli.DEFAULT_MODEL)
 
+    def test_run_with_ui_tui_dispatches_to_run_tui(self):
+        with tempfile.TemporaryDirectory() as root, \
+             patch("coco.cli.run_tui") as mock_run_tui, \
+             patch.object(sys, "argv", ["coco", "run", "task", "--sandbox-root", root, "--ui", "tui"]):
+            cli.main()
+
+        mock_run_tui.assert_called_once()
+        task, sandbox_root, model_name = mock_run_tui.call_args[0]
+        self.assertEqual(task, "task")
+        self.assertEqual(sandbox_root, root)
+        self.assertEqual(model_name, cli.DEFAULT_MODEL)
+
     def test_summary_written_even_if_orchestrator_raises(self):
         # The finally block must not be skipped just because the run blew up mid-task —
         # otherwise a crashed session leaves no .mem/ trace at all to debug from.
