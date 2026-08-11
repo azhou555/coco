@@ -1,6 +1,8 @@
 """textual-based live TUI (docs/superpowers/specs/2026-08-11-tui-design.md). Opted into with
 `coco run ... --ui tui`; default CLI behavior is untouched.
 """
+import threading
+
 from textual.app import App, ComposeResult
 from textual.widgets import Static
 
@@ -44,6 +46,81 @@ class CocoApp(App):
             self._render_steps()
             self._log_lines = []
             self.query_one("#log", Static).update("")
+        elif kind == "tool_call":
+            line = f"[#3a4a6b]›[/] {data['name']} [#565c6e]{data['args']}[/] {data['result'][:80]}"
+            self._log_lines.append(line)
+            self.query_one("#log", Static).update("\n".join(self._log_lines))
+        elif kind == "resource_violation":
+            self._log_lines.append(f"[#d9534f]resource violation: {data['message']}[/]")
+            self.query_one("#log", Static).update("\n".join(self._log_lines))
+
+    def ask_review(self, rule_name: str, details: str) -> str:
+        return self._block_for_answer("review", f"{details} ({rule_name})", {
+            "a": "approve", "r": "reject", "e": "edit",
+        })
+
+    def ask_extend(self, command: str) -> bool:
+        answer = self._block_for_answer("extend", f"{command!r} still running, extend?", {
+            "y": True, "n": False,
+        })
+        return answer
+
+    def ask_direction(self, message: str) -> str:
+        event = threading.Event()
+        box = {}
+        self.call_from_thread(self._show_direction_prompt, message, event, box)
+        event.wait()
+        return box["answer"]
+
+    def _block_for_answer(self, kind: str, prompt_text: str, key_map: dict):
+        event = threading.Event()
+        box = {}
+        self.call_from_thread(self._show_choice_prompt, kind, prompt_text, key_map, event, box)
+        event.wait()
+        return box["answer"]
+
+    def _show_choice_prompt(self, kind, prompt_text, key_map, event, box) -> None:
+        choices = "   ".join(f"[{('#59a5ff' if v in ('approve', True) else '#8b90a0')}]{k} · {v}[/]"
+                              for k, v in key_map.items())
+        self.pending = {"kind": kind, "key_map": key_map, "event": event, "box": box}
+        self.query_one("#prompt", Static).update(f"[#6b7285]{prompt_text}[/]\n{choices}")
+        self.query_one("#prompt").styles.display = "block"
+
+    def _show_direction_prompt(self, message, event, box) -> None:
+        from textual.widgets import Input
+        self.pending = {"kind": "direction", "event": event, "box": box}
+        prompt = self.query_one("#prompt", Static)
+        prompt.update(f"[#6b7285]{message}[/]")
+        prompt.styles.display = "block"
+        self._direction_input = Input(id="direction-input")
+        self.mount(self._direction_input)
+        self._direction_input.focus()
+
+    def on_input_submitted(self, event) -> None:
+        pending = getattr(self, "pending", None)
+        if pending is None or pending["kind"] != "direction":
+            return
+        pending["box"]["answer"] = event.value
+        self._resolve_pending()
+
+    def on_key(self, event) -> None:
+        pending = getattr(self, "pending", None)
+        if pending is None or pending["kind"] not in ("review", "extend"):
+            return
+        key_map = pending["key_map"]
+        if event.key in key_map:
+            pending["box"]["answer"] = key_map[event.key]
+            self._resolve_pending()
+
+    def _resolve_pending(self) -> None:
+        pending = self.pending
+        self.pending = None
+        self.query_one("#prompt", Static).update("")
+        self.query_one("#prompt").styles.display = "none"
+        if getattr(self, "_direction_input", None) is not None:
+            self._direction_input.remove()
+            self._direction_input = None
+        pending["event"].set()
 
     def _render_steps(self) -> None:
         parts = []
@@ -57,3 +134,17 @@ class CocoApp(App):
                 marker, marker_color, name_color = "·", DIM_COLOR, DIM_COLOR
             parts.append(f"[{marker_color}]{marker}[/] [{name_color}]{name}[/]")
         self.query_one("#steps", Static).update("   ".join(parts))
+
+
+class TUIQueueBackend:
+    def __init__(self, app: CocoApp):
+        self.app = app
+
+    def request_review(self, rule_name: str, details: str) -> str:
+        return self.app.ask_review(rule_name, details)
+
+    def request_direction(self, message: str) -> str:
+        return self.app.ask_direction(message)
+
+    def confirm_extend(self, command: str) -> bool:
+        return self.app.ask_extend(command)

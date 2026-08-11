@@ -1,6 +1,8 @@
+import threading
 import unittest
 
-from coco.tui import CocoApp
+from coco import queue
+from coco.tui import CocoApp, TUIQueueBackend
 
 
 class TestTuiSkeleton(unittest.IsolatedAsyncioTestCase):
@@ -32,6 +34,40 @@ class TestTuiSkeleton(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(app.current_index, 1)
             log_text = str(app.query_one("#log").render())
             self.assertEqual(log_text.strip(), "")
+
+
+class TestTuiPromptRoundTrip(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self._original_backend = queue.get_backend()
+
+    async def asyncTearDown(self):
+        queue.set_backend(self._original_backend)
+
+    async def test_review_prompt_resolves_on_keypress(self):
+        app = CocoApp()
+        async with app.run_test() as pilot:
+            queue.set_backend(TUIQueueBackend(app))
+            result_box = {}
+
+            def worker():
+                result_box["answer"] = queue.request_review("Test file edits", "edit_file(tests/test_x.py)")
+
+            t = threading.Thread(target=worker)
+            t.start()
+            await pilot.pause()
+            await pilot.press("a")
+            t.join(timeout=2)
+
+            self.assertEqual(result_box["answer"], "approve")
+
+    async def test_tool_call_event_appends_log_line(self):
+        app = CocoApp()
+        async with app.run_test() as pilot:
+            app._apply_event("tool_call", {"name": "read_file", "args": {"path": "x.py"}, "result": "ok"})
+            await pilot.pause()
+
+            log_text = str(app.query_one("#log").render())
+            self.assertIn("read_file", log_text)
 
 
 if __name__ == "__main__":
