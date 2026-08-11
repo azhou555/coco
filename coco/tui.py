@@ -12,7 +12,9 @@ Two threading.Events coordinate them:
 """
 import threading
 
+from rich.markup import escape as _escape_markup
 from textual.app import App, ComposeResult
+from textual.containers import Vertical
 from textual.widgets import Input, RichLog, Static
 
 from . import orchestrator, queue
@@ -48,7 +50,8 @@ class CocoApp(App):
     Screen { background: #12141a; color: #aab0c2; }
     #steps { padding: 1 2; height: auto; }
     #log { padding: 1 2; height: 1fr; background: #12141a; scrollbar-size: 0 0; }
-    #prompt { padding: 1 2; height: auto; display: none; }
+    #prompt { padding: 1 2; height: auto; display: none; background: #12141a; }
+    #prompt-message { height: auto; }
     """
 
     def __init__(self, task_description=None, sandbox_root=None, model_name=None, memory=None):
@@ -73,7 +76,8 @@ class CocoApp(App):
         # RichLog, not Static: a Static clips anything past its rendered height, so the log
         # would freeze after ~19 tool calls. RichLog scrolls and auto-follows the tail.
         yield RichLog(id="log", markup=True, wrap=True)
-        yield Static(id="prompt")
+        with Vertical(id="prompt"):
+            yield Static(id="prompt-message")
 
     def on_mount(self) -> None:
         self._ui_ready.set()
@@ -157,12 +161,13 @@ class CocoApp(App):
             self._render_steps()
         elif kind == "tool_call":
             self.query_one("#log", RichLog).write(
-                f"[{DIM_COLOR}]›[/] {data['name']} [{DIM_COLOR}]{data['args']}[/] "
-                f"[{DIM_COLOR}]{data['result'][:80]}[/]"
+                f"[{DIM_COLOR}]›[/] {_escape_markup(data['name'])} "
+                f"[{DIM_COLOR}]{_escape_markup(str(data['args']))}[/] "
+                f"[{DIM_COLOR}]{_escape_markup(str(data['result'])[:80])}[/]"
             )
         elif kind == "resource_violation":
             self.query_one("#log", RichLog).write(
-                f"[{FAIL_COLOR}]resource violation: {data['message']}[/]"
+                f"[{FAIL_COLOR}]resource violation: {_escape_markup(data['message'])}[/]"
             )
 
     def ask_review(self, rule_name: str, details: str) -> str:
@@ -229,7 +234,9 @@ class CocoApp(App):
             # Spec: a step awaiting review shows a yellow marker.
             self._step_statuses[self.current_index] = "review"
             self._render_steps()
-        self.query_one("#prompt", Static).update(f"[{DIM_COLOR}]{prompt_text}[/]\n{choices}")
+        self.query_one("#prompt-message", Static).update(
+            f"[{DIM_COLOR}]{_escape_markup(prompt_text)}[/]\n{choices}"
+        )
         self.query_one("#prompt").styles.display = "block"
 
     def _show_direction_prompt(self, message, event, box, failsafe=DIRECTION_FAILSAFE) -> None:
@@ -237,12 +244,14 @@ class CocoApp(App):
             raise RuntimeError("a prompt is already pending")
         # TODO: click-to-select is a known gap vs. the approved spec (see _show_choice_prompt).
         self.pending = {"kind": "direction", "event": event, "box": box, "failsafe": failsafe}
-        prompt = self.query_one("#prompt", Static)
-        prompt.update(f"[{DIM_COLOR}]{message}[/]")
-        prompt.styles.display = "block"
+        self.query_one("#prompt-message", Static).update(
+            f"[{DIM_COLOR}]{_escape_markup(message)}[/]"
+        )
+        self.query_one("#prompt").styles.display = "block"
         self._direction_input = Input(id="direction-input")
-        # Mounted *into* #prompt, not at the screen root: spec says "same region, different
-        # control", so the input has to live inside the prompt bar.
+        # Mounted *into* #prompt (the Vertical container), alongside #prompt-message rather
+        # than on top of it: spec says "same region, different control", so the input has to
+        # live in the prompt bar without overdrawing the message that explains why it's there.
         self.query_one("#prompt").mount(self._direction_input)
         self._direction_input.focus()
 
@@ -268,7 +277,7 @@ class CocoApp(App):
         if pending["kind"] == "review" and self._step_statuses.get(self.current_index) == "review":
             self._step_statuses.pop(self.current_index, None)
             self._render_steps()
-        self.query_one("#prompt", Static).update("")
+        self.query_one("#prompt-message", Static).update("")
         self.query_one("#prompt").styles.display = "none"
         if self._direction_input is not None:
             self._direction_input.remove()
@@ -278,7 +287,7 @@ class CocoApp(App):
     def _render_steps(self) -> None:
         parts = []
         for idx, step in enumerate(self.steps):
-            name = step["step_description"]
+            name = _escape_markup(step["step_description"])
             status = self._step_statuses.get(idx)
             if status == "pass":
                 marker, marker_color, name_color = "✔", PASS_COLOR, DIM_NAME_COLOR
@@ -288,6 +297,11 @@ class CocoApp(App):
                 marker, marker_color, name_color = "▶", PENDING_COLOR, CURRENT_NAME_COLOR
             elif idx == self.current_index:
                 marker, marker_color, name_color = "▶", CURRENT_COLOR, CURRENT_NAME_COLOR
+            elif idx < self.current_index:
+                # No step_result was recorded in this process (e.g. a resumed session that
+                # started at i = completed_step_count, skipping already-finished steps) — but
+                # the orchestrator wouldn't be past this index unless it had passed.
+                marker, marker_color, name_color = "✔", PASS_COLOR, DIM_NAME_COLOR
             else:
                 marker, marker_color, name_color = "·", DIM_COLOR, DIM_COLOR
             parts.append(f"[{marker_color}]{marker}[/] [{name_color}]{name}[/]")

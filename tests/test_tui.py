@@ -5,6 +5,8 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+from textual.widgets import Input, Static
+
 from coco import git_ops, queue, subloop
 from coco.tui import CocoApp, TUIQueueBackend
 
@@ -119,6 +121,27 @@ class TestTuiSkeleton(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(app._step_statuses, {})
             self.assertNotIn("✘", str(app.query_one("#steps").render()))
 
+    async def test_resumed_session_shows_skipped_steps_as_passed_not_dim(self):
+        # Regression: on a resumed session orchestrator.run starts at
+        # i = completed_step_count, skipping already-finished steps. Those steps never emit a
+        # step_result in this process, so they must not render as untouched/dim.
+        app = CocoApp()
+        async with app.run_test() as pilot:
+            steps = [
+                {"step_description": "first", "success_criteria": "true"},
+                {"step_description": "second", "success_criteria": "true"},
+                {"step_description": "third", "success_criteria": "true"},
+            ]
+            app._apply_event("plan_ready", {"steps": steps})
+            app._apply_event("step_start", {"index": 2, "step": steps[2]})
+            await pilot.pause()
+
+            self.assertEqual(app._step_statuses, {})
+            rendered = str(app.query_one("#steps").render())
+            # Steps 0 and 1 (skipped, no recorded status) still read as passed/green.
+            self.assertEqual(rendered.count("✔"), 2)
+            self.assertIn("▶", rendered)  # step 2 is the current/running one
+
     async def test_log_keeps_all_lines_past_the_visible_height(self):
         # Regression: a Static clipped everything past its rendered height, so the log froze
         # after ~19 tool calls.
@@ -172,7 +195,7 @@ class TestTuiPromptRoundTrip(unittest.IsolatedAsyncioTestCase):
             t.start()
             await _wait_for_pending(app, pilot)
 
-            prompt_text = str(app.query_one("#prompt").render())
+            prompt_text = str(app.query_one("#prompt-message").render())
             self.assertIn("y · extend", prompt_text)
             self.assertIn("n · stop", prompt_text)
             self.assertNotIn("True", prompt_text)
@@ -218,6 +241,41 @@ class TestTuiPromptRoundTrip(unittest.IsolatedAsyncioTestCase):
             t.join(timeout=2)
             self.assertEqual(result_box["answer"], "go left")
 
+    async def test_direction_prompt_message_stays_visible_alongside_the_input(self):
+        # Regression: the Input used to be mounted directly into #prompt when #prompt was
+        # itself the Static rendering the message, so the Input fully overdrew the message —
+        # the user saw an unlabeled, contextless text box instead of the escalation question.
+        app = CocoApp()
+        async with app.run_test() as pilot:
+            queue.set_backend(TUIQueueBackend(app))
+            message = "step 3 failed twice; last test output: AssertionError: expected 4 got 3"
+
+            t = threading.Thread(target=lambda: queue.request_direction(message))
+            t.start()
+            await _wait_for_pending(app, pilot)
+            await pilot.pause()
+
+            # The input is mounted and visible...
+            self.assertIsNotNone(app.query_one("#direction-input", Input))
+            # ...but so is the original escalation message, not just the input box. A live
+            # headless render (export_screenshot renders the actual compositor output as SVG
+            # text) is the strongest check here: it proves the message isn't being overdrawn
+            # by the Input, not merely that both widgets exist somewhere in the tree.
+            # The SVG renders spaces as literal "&#160;" (non-breaking space) entities, so
+            # unescape before substring-matching the message.
+            import html
+            screenshot = html.unescape(app.export_screenshot()).replace("\xa0", " ")
+            self.assertIn("step 3 failed twice", screenshot)
+            self.assertIn("AssertionError", screenshot)
+            # Fallback/belt-and-suspenders: the message widget's own content, independent of
+            # rendering/layout.
+            rendered_message = str(app.query_one("#prompt-message", Static).render())
+            self.assertIn(message, rendered_message)
+
+            app.query_one("#direction-input", Input).value = "try a different approach"
+            await pilot.press("enter")
+            t.join(timeout=2)
+
     async def test_tool_call_event_appends_log_line(self):
         app = CocoApp()
         async with app.run_test() as pilot:
@@ -225,6 +283,22 @@ class TestTuiPromptRoundTrip(unittest.IsolatedAsyncioTestCase):
             await pilot.pause()
 
             self.assertIn("read_file", _log_text(app))
+
+    async def test_tool_call_result_with_markup_syntax_does_not_crash_the_log(self):
+        # Regression: real tool output can contain literal Rich markup syntax (e.g. shell
+        # output with brackets). Interpolating it unescaped into a markup-enabled RichLog
+        # write raises rich.errors.MarkupError, crashing the whole session.
+        app = CocoApp()
+        async with app.run_test() as pilot:
+            app._apply_event(
+                "tool_call",
+                {"name": "run_shell", "args": {"cmd": "echo x"},
+                 "result": "[bold]not a tag[/bold] and [red]also not[/red]"},
+            )
+            await pilot.pause()
+
+            text = _log_text(app)
+            self.assertIn("not a tag", text)
 
     async def test_second_prompt_while_one_pending_raises_instead_of_clobbering(self):
         app = CocoApp()
