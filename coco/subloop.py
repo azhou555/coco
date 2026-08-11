@@ -72,7 +72,7 @@ def _dispatch(sandbox_root: str, name: str, args: dict) -> tuple[str, bool]:
     return f"unknown tool {name!r}", False
 
 
-def run_step(sandbox_root: str, model_name: str, step: dict, memory=None) -> dict:
+def run_step(sandbox_root: str, model_name: str, step: dict, memory=None, on_event=None) -> dict:
     """step: {step_description, success_criteria, relevant_files, scratchpad_path}."""
     tracker = SessionTracker()
     files_touched: list[str] = []
@@ -105,10 +105,14 @@ def run_step(sandbox_root: str, model_name: str, step: dict, memory=None) -> dic
                 tracker.record_tool_call(name, args)
             except (StuckLoopError, TurnCapError) as e:
                 resource_violation = str(e)
+                if on_event is not None:
+                    on_event("resource_violation", message=resource_violation)
                 break
             result_text, mutated = _dispatch(sandbox_root, name, args)
             if memory is not None:
                 memory.record_tool_call(name, args, result_text)
+            if on_event is not None:
+                on_event("tool_call", name=name, args=args, result=result_text)
             if mutated:
                 files_touched.append(args.get("path", args.get("command", "")))
             messages.append({"role": "tool", "content": result_text})

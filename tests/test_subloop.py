@@ -44,6 +44,29 @@ class TestSubloopResourceGovernance(unittest.TestCase):
         self.assertIn("resource governance", result["notes"])
 
 
+class TestSubloopEvents(unittest.TestCase):
+    def test_on_event_fires_for_tool_calls_and_resource_violations(self):
+        events = []
+        responses = [_tool_call("list_dir", {"path": "."})] * 10
+
+        with tempfile.TemporaryDirectory() as root:
+            git_ops.ensure_repo(root)
+            with patch("coco.subloop.call_model", side_effect=responses):
+                subloop.run_step(
+                    root, "fake-model",
+                    {"step_description": "loop forever", "success_criteria": "true"},
+                    on_event=lambda kind, **data: events.append((kind, data)),
+                )
+
+        tool_call_events = [e for e in events if e[0] == "tool_call"]
+        violation_events = [e for e in events if e[0] == "resource_violation"]
+        self.assertGreaterEqual(len(tool_call_events), 1)
+        self.assertEqual(tool_call_events[0][1]["name"], "list_dir")
+        self.assertEqual(tool_call_events[0][1]["args"], {"path": "."})
+        self.assertEqual(len(violation_events), 1)
+        self.assertTrue(len(violation_events[0][1]["message"]) > 0)
+
+
 class TestSuccessCriteriaGuardrails(unittest.TestCase):
     # Regression: success_criteria comes from the model's own plan, not a live tool call, and
     # used to run via tools.run_shell completely unguarded — a model-planned test command like
