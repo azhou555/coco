@@ -1,0 +1,24 @@
+"""Human-input queue (DESIGN.md §1, §9). v1 = blocking stdin prompt; a single CLI session
+degrades this to a plain synchronous wait, which is the whole point — no redesign needed
+if concurrent sessions get added later, they'd just contend for the same prompt.
+"""
+
+
+def request_review(rule_name: str, details: str) -> str:
+    print(f"\n[REVIEW] triggered by: {rule_name}\n{details}")
+    try:
+        answer = input("approve / reject / edit? ").strip().lower()
+    except EOFError:
+        # No human attached to answer (e.g. unattended run) — fail safe, deny by default.
+        return "reject"
+    return answer if answer in ("approve", "reject", "edit") else "reject"
+
+
+def request_direction(message: str) -> str:
+    print(f"\n[HUMAN INPUT NEEDED] {message}")
+    return input("> ")
+
+
+def confirm_extend(command: str) -> bool:
+    answer = input(f"\n[SHELL] {command!r} still running, extend 5 more minutes? [y/N] ")
+    return answer.strip().lower().startswith("y")

@@ -1,0 +1,6 @@
+.venv/
+coco.egg-info/
+__pycache__/
+*.pyc
+.superpowers/
+.worktrees/
