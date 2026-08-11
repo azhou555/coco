@@ -47,7 +47,7 @@ class CocoApp(App):
             self._log_lines = []
             self.query_one("#log", Static).update("")
         elif kind == "tool_call":
-            line = f"[#3a4a6b]›[/] {data['name']} [#565c6e]{data['args']}[/] {data['result'][:80]}"
+            line = f"[#565c6e]›[/] {data['name']} [#565c6e]{data['args']}[/] [#565c6e]{data['result'][:80]}[/]"
             self._log_lines.append(line)
             self.query_one("#log", Static).update("\n".join(self._log_lines))
         elif kind == "resource_violation":
@@ -80,17 +80,19 @@ class CocoApp(App):
         return box["answer"]
 
     def _show_choice_prompt(self, kind, prompt_text, key_map, event, box) -> None:
-        choices = "   ".join(f"[{('#59a5ff' if v in ('approve', True) else '#8b90a0')}]{k} · {v}[/]"
+        assert getattr(self, "pending", None) is None, "a prompt is already pending"
+        choices = "   ".join(f"[{('#59a5ff' if v in ('approve', True) else '#565c6e')}]{k} · {v}[/]"
                               for k, v in key_map.items())
         self.pending = {"kind": kind, "key_map": key_map, "event": event, "box": box}
-        self.query_one("#prompt", Static).update(f"[#6b7285]{prompt_text}[/]\n{choices}")
+        self.query_one("#prompt", Static).update(f"[#565c6e]{prompt_text}[/]\n{choices}")
         self.query_one("#prompt").styles.display = "block"
 
     def _show_direction_prompt(self, message, event, box) -> None:
+        assert getattr(self, "pending", None) is None, "a prompt is already pending"
         from textual.widgets import Input
         self.pending = {"kind": "direction", "event": event, "box": box}
         prompt = self.query_one("#prompt", Static)
-        prompt.update(f"[#6b7285]{message}[/]")
+        prompt.update(f"[#565c6e]{message}[/]")
         prompt.styles.display = "block"
         self._direction_input = Input(id="direction-input")
         self.mount(self._direction_input)

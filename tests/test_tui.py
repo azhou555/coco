@@ -69,6 +69,16 @@ class TestTuiPromptRoundTrip(unittest.IsolatedAsyncioTestCase):
             log_text = str(app.query_one("#log").render())
             self.assertIn("read_file", log_text)
 
+    async def test_second_prompt_while_one_pending_raises_instead_of_clobbering(self):
+        app = CocoApp()
+        async with app.run_test():
+            event = threading.Event()
+            box = {}
+            app._show_choice_prompt("review", "first prompt", {"a": "approve"}, event, box)
+
+            with self.assertRaises(AssertionError):
+                app._show_direction_prompt("second prompt", threading.Event(), {})
+
 
 if __name__ == "__main__":
     unittest.main()
