@@ -2,6 +2,7 @@
 name = "coco"
 version = "0.1.0"
 requires-python = ">=3.10"
+dependencies = ["textual>=0.60"]
 
 [project.scripts]
 coco = "coco.cli:main"
