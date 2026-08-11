@@ -21,7 +21,7 @@ class TestCli(unittest.TestCase):
 
     def test_run_with_ui_tui_dispatches_to_run_tui(self):
         with tempfile.TemporaryDirectory() as root, \
-             patch("coco.cli.run_tui") as mock_run_tui, \
+             patch("coco.tui.run_tui") as mock_run_tui, \
              patch.object(sys, "argv", ["coco", "run", "task", "--sandbox-root", root, "--ui", "tui"]):
             cli.main()
 

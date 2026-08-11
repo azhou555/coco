@@ -6,7 +6,6 @@ import uuid
 
 from . import orchestrator
 from .memory import SessionMemory
-from .tui import run_tui
 
 DEFAULT_MODEL = "qwen2.5"
 
@@ -27,6 +26,10 @@ def main() -> None:
         memory = SessionMemory(args.sandbox_root, session_id)
         try:
             if args.ui == "tui":
+                # Imported lazily so the default (non-TUI) path never pays textual's import
+                # cost — it's the only non-stdlib dependency and only this branch needs it.
+                from .tui import run_tui
+
                 run_tui(args.task, args.sandbox_root, args.model, memory=memory)
             else:
                 orchestrator.run(args.task, args.sandbox_root, args.model, memory=memory)

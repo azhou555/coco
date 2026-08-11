@@ -1,9 +1,38 @@
+import tempfile
 import threading
+import time
 import unittest
+from pathlib import Path
 from unittest.mock import patch
 
-from coco import queue
+from coco import git_ops, queue, subloop
 from coco.tui import CocoApp, TUIQueueBackend
+
+
+def _log_text(app) -> str:
+    """RichLog keeps rendered Strips rather than a single renderable — join them back."""
+    from textual.widgets import RichLog
+
+    return "\n".join(strip.text for strip in app.query_one("#log", RichLog).lines)
+
+
+async def _join(thread, pilot, timeout=10.0):
+    """Wait on a worker thread without blocking the UI's event loop."""
+    deadline = time.monotonic() + timeout
+    while thread.is_alive() and time.monotonic() < deadline:
+        await pilot.pause()
+        time.sleep(0.01)
+    return not thread.is_alive()
+
+
+async def _wait_for_pending(app, pilot, timeout=3.0):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if app.pending is not None:
+            return True
+        await pilot.pause()
+        time.sleep(0.01)
+    return False
 
 
 class TestTuiSkeleton(unittest.IsolatedAsyncioTestCase):
@@ -17,9 +46,12 @@ class TestTuiSkeleton(unittest.IsolatedAsyncioTestCase):
             app._apply_event("plan_ready", {"steps": steps})
             await pilot.pause()
 
-            rendered = app.query_one("#steps").render()
-            self.assertIn("add retry decorator", str(rendered))
-            self.assertIn("wire into fetch_user", str(rendered))
+            rendered = str(app.query_one("#steps").render())
+            self.assertIn("add retry decorator", rendered)
+            self.assertIn("wire into fetch_user", rendered)
+            # plan_ready alone must not light step 0 up as "running".
+            self.assertEqual(app.current_index, -1)
+            self.assertNotIn("▶", rendered)
 
     async def test_step_start_marks_current_step_and_clears_log(self):
         app = CocoApp()
@@ -30,11 +62,77 @@ class TestTuiSkeleton(unittest.IsolatedAsyncioTestCase):
             ]
             app._apply_event("plan_ready", {"steps": steps})
             app._apply_event("step_start", {"index": 1, "step": steps[1]})
+            app._apply_event(
+                "tool_call", {"name": "read_file", "args": {"path": "x.py"}, "result": "ok"}
+            )
+            await pilot.pause()
+            self.assertIn("read_file", _log_text(app))
+
+            app._apply_event("step_start", {"index": 1, "step": steps[1]})
             await pilot.pause()
 
             self.assertEqual(app.current_index, 1)
-            log_text = str(app.query_one("#log").render())
-            self.assertEqual(log_text.strip(), "")
+            self.assertEqual(_log_text(app).strip(), "")
+
+    async def test_step_result_colors_markers_pass_and_fail(self):
+        app = CocoApp()
+        async with app.run_test() as pilot:
+            steps = [
+                {"step_description": "first", "success_criteria": "true"},
+                {"step_description": "second", "success_criteria": "true"},
+            ]
+            app._apply_event("plan_ready", {"steps": steps})
+            app._apply_event("step_start", {"index": 0, "step": steps[0]})
+            app._apply_event("step_result", {"index": 0, "result": {"status": "pass"}})
+            app._apply_event("step_start", {"index": 1, "step": steps[1]})
+            app._apply_event("step_result", {"index": 1, "result": {"status": "fail"}})
+            await pilot.pause()
+
+            self.assertEqual(app._step_statuses, {0: "pass", 1: "fail"})
+            rendered = str(app.query_one("#steps").render())
+            self.assertIn("✔", rendered)  # pass marker (green)
+            self.assertIn("✘", rendered)  # fail marker (red)
+
+    async def test_last_step_turns_green_after_its_result(self):
+        # Nothing advances current_index past the last step, so only step_result can make the
+        # final step read as done.
+        app = CocoApp()
+        async with app.run_test() as pilot:
+            steps = [{"step_description": "only step", "success_criteria": "true"}]
+            app._apply_event("plan_ready", {"steps": steps})
+            app._apply_event("step_start", {"index": 0, "step": steps[0]})
+            app._apply_event("step_result", {"index": 0, "result": {"status": "pass"}})
+            await pilot.pause()
+
+            self.assertIn("✔", str(app.query_one("#steps").render()))
+
+    async def test_retry_after_failure_clears_the_fail_marker(self):
+        app = CocoApp()
+        async with app.run_test() as pilot:
+            steps = [{"step_description": "flaky", "success_criteria": "true"}]
+            app._apply_event("plan_ready", {"steps": steps})
+            app._apply_event("step_start", {"index": 0, "step": steps[0]})
+            app._apply_event("step_result", {"index": 0, "result": {"status": "fail"}})
+            app._apply_event("step_start", {"index": 0, "step": steps[0]})
+            await pilot.pause()
+
+            self.assertEqual(app._step_statuses, {})
+            self.assertNotIn("✘", str(app.query_one("#steps").render()))
+
+    async def test_log_keeps_all_lines_past_the_visible_height(self):
+        # Regression: a Static clipped everything past its rendered height, so the log froze
+        # after ~19 tool calls.
+        app = CocoApp()
+        async with app.run_test() as pilot:
+            for i in range(60):
+                app._apply_event(
+                    "tool_call", {"name": f"call_{i}", "args": {}, "result": "ok"}
+                )
+            await pilot.pause()
+
+            text = _log_text(app)
+            self.assertIn("call_0", text)
+            self.assertIn("call_59", text)
 
 
 class TestTuiPromptRoundTrip(unittest.IsolatedAsyncioTestCase):
@@ -55,11 +153,70 @@ class TestTuiPromptRoundTrip(unittest.IsolatedAsyncioTestCase):
 
             t = threading.Thread(target=worker)
             t.start()
-            await pilot.pause()
+            await _wait_for_pending(app, pilot)
             await pilot.press("a")
             t.join(timeout=2)
 
             self.assertEqual(result_box["answer"], "approve")
+
+    async def test_extend_prompt_shows_readable_labels(self):
+        app = CocoApp()
+        async with app.run_test() as pilot:
+            queue.set_backend(TUIQueueBackend(app))
+            result_box = {}
+
+            def worker():
+                result_box["answer"] = queue.confirm_extend("sleep 999")
+
+            t = threading.Thread(target=worker)
+            t.start()
+            await _wait_for_pending(app, pilot)
+
+            prompt_text = str(app.query_one("#prompt").render())
+            self.assertIn("y · extend", prompt_text)
+            self.assertIn("n · stop", prompt_text)
+            self.assertNotIn("True", prompt_text)
+            self.assertNotIn("False", prompt_text)
+
+            await pilot.press("y")
+            t.join(timeout=2)
+            self.assertIs(result_box["answer"], True)
+
+    async def test_review_prompt_marks_step_review_pending_then_clears(self):
+        app = CocoApp()
+        async with app.run_test() as pilot:
+            queue.set_backend(TUIQueueBackend(app))
+            app._apply_event("plan_ready", {"steps": [{"step_description": "s", "success_criteria": "true"}]})
+            app._apply_event("step_start", {"index": 0, "step": {"step_description": "s"}})
+
+            t = threading.Thread(target=lambda: queue.request_review("Test file edits", "x"))
+            t.start()
+            await _wait_for_pending(app, pilot)
+            self.assertEqual(app._step_statuses.get(0), "review")
+
+            await pilot.press("r")
+            t.join(timeout=2)
+            self.assertNotIn(0, app._step_statuses)
+
+    async def test_direction_input_is_mounted_inside_the_prompt_bar(self):
+        app = CocoApp()
+        async with app.run_test() as pilot:
+            queue.set_backend(TUIQueueBackend(app))
+            result_box = {}
+
+            def worker():
+                result_box["answer"] = queue.request_direction("what now?")
+
+            t = threading.Thread(target=worker)
+            t.start()
+            await _wait_for_pending(app, pilot)
+
+            self.assertIs(app.query_one("#direction-input").parent, app.query_one("#prompt"))
+
+            app.query_one("#direction-input").value = "go left"
+            await pilot.press("enter")
+            t.join(timeout=2)
+            self.assertEqual(result_box["answer"], "go left")
 
     async def test_tool_call_event_appends_log_line(self):
         app = CocoApp()
@@ -67,23 +224,136 @@ class TestTuiPromptRoundTrip(unittest.IsolatedAsyncioTestCase):
             app._apply_event("tool_call", {"name": "read_file", "args": {"path": "x.py"}, "result": "ok"})
             await pilot.pause()
 
-            log_text = str(app.query_one("#log").render())
-            self.assertIn("read_file", log_text)
+            self.assertIn("read_file", _log_text(app))
 
     async def test_second_prompt_while_one_pending_raises_instead_of_clobbering(self):
         app = CocoApp()
         async with app.run_test():
             event = threading.Event()
             box = {}
-            app._show_choice_prompt("review", "first prompt", {"a": "approve"}, event, box)
+            app._show_choice_prompt(
+                "review", "first prompt", {"a": "approve"}, {"a": "approve"},
+                "a", event, box, "reject",
+            )
 
-            with self.assertRaises(AssertionError):
+            # Explicit raise, not `assert` — `assert` is stripped under -O/PYTHONOPTIMIZE.
+            with self.assertRaises(RuntimeError):
                 app._show_direction_prompt("second prompt", threading.Event(), {})
 
 
+class TestTuiShutdown(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self._original_backend = queue.get_backend()
+
+    async def asyncTearDown(self):
+        queue.set_backend(self._original_backend)
+
+    async def test_quitting_with_a_prompt_pending_unblocks_the_worker(self):
+        # Otherwise the worker stays parked in event.wait() forever, thread.join() never
+        # returns, and cli.main()'s finally: memory.write_summary never runs.
+        app = CocoApp()
+        result_box = {}
+
+        async with app.run_test() as pilot:
+            queue.set_backend(TUIQueueBackend(app))
+
+            def worker():
+                result_box["answer"] = queue.request_review("Test file edits", "x")
+
+            t = threading.Thread(target=worker)
+            t.start()
+            await _wait_for_pending(app, pilot)
+            app.exit()
+
+        t.join(timeout=2)
+        self.assertFalse(t.is_alive())
+        self.assertEqual(result_box["answer"], "reject")  # fail-safe: deny
+
+    def test_prompts_return_failsafes_once_shutdown_is_flagged(self):
+        app = CocoApp()
+        app._begin_shutting_down()
+        self.assertEqual(app.ask_review("rule", "details"), "reject")
+        self.assertIs(app.ask_extend("sleep 999"), False)
+        self.assertEqual(app.ask_direction("what now?"), "")
+
+    def test_orchestrator_does_not_start_after_shutdown(self):
+        app = CocoApp("task", "/tmp/whatever", "fake-model")
+        app._begin_shutting_down()
+        with patch("coco.tui.orchestrator.run") as mock_run:
+            app._run_orchestrator()
+        mock_run.assert_not_called()
+
+    def test_handle_event_stops_the_orchestrator_once_shutdown_is_flagged(self):
+        from coco.tui import _ShutdownRequested
+
+        app = CocoApp()
+        app._begin_shutting_down()
+        with self.assertRaises(_ShutdownRequested):
+            app.handle_event("tool_call", name="read_file", args={}, result="ok")
+
+
+class TestTuiIntegration(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self._original_backend = queue.get_backend()
+
+    async def asyncTearDown(self):
+        queue.set_backend(self._original_backend)
+
+    async def test_real_review_verdict_round_trips_from_subloop_to_tui_and_back(self):
+        # End-to-end through the assembled stack: a real guardrails REVIEW verdict raised by
+        # subloop._dispatch, answered with a real keypress on a real CocoApp, and the approved
+        # edit actually applied.
+        with tempfile.TemporaryDirectory() as root:
+            git_ops.ensure_repo(root)
+            target = Path(root) / "tests" / "test_x.py"
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text("old\n")
+            git_ops.commit_step(root, "seed")
+
+            responses = [
+                {"role": "assistant", "tool_calls": [{"function": {
+                    "name": "edit_file",
+                    "arguments": {"path": "tests/test_x.py", "old_str": "old", "new_str": "new"},
+                }}]},
+                {"role": "assistant", "tool_calls": [{"function": {
+                    "name": "finish", "arguments": {"notes": "done"},
+                }}]},
+            ]
+
+            app = CocoApp()
+            result_box = {}
+            async with app.run_test() as pilot:
+                queue.set_backend(TUIQueueBackend(app))
+
+                def worker():
+                    with patch("coco.subloop.call_model", side_effect=responses):
+                        result_box["result"] = subloop.run_step(
+                            root, "fake-model",
+                            {"step_description": "edit a test file", "success_criteria": "true"},
+                        )
+
+                t = threading.Thread(target=worker)
+                t.start()
+                self.assertTrue(await _wait_for_pending(app, pilot), "review prompt never appeared")
+                self.assertEqual(app.pending["kind"], "review")
+
+                await pilot.press("a")  # approve
+                self.assertTrue(await _join(t, pilot), "run_step never finished")
+
+            self.assertEqual(result_box["result"]["status"], "pass")
+            self.assertEqual(target.read_text(), "new\n")  # approved edit was applied
+
+
 class TestTuiRunEntrypoint(unittest.TestCase):
+    def setUp(self):
+        self._original_backend = queue.get_backend()
+
+    def tearDown(self):
+        queue.set_backend(self._original_backend)
+
     def test_run_tui_starts_orchestrator_with_event_callback_and_installs_backend(self):
         captured = {}
+        orchestrator_done = threading.Event()
 
         def fake_orchestrator_run(task_description, sandbox_root, model_name, memory=None, on_event=None):
             captured["task_description"] = task_description
@@ -91,9 +361,16 @@ class TestTuiRunEntrypoint(unittest.TestCase):
             captured["model_name"] = model_name
             captured["on_event_is_callable"] = callable(on_event)
             captured["backend"] = queue.get_backend()
+            orchestrator_done.set()
+
+        def fake_app_run(self):
+            # Stand in for the real event loop: signal readiness, stay "up" until the
+            # orchestrator thread is done, like a real session would.
+            self._ui_ready.set()
+            orchestrator_done.wait(timeout=5)
 
         with patch("coco.tui.orchestrator.run", side_effect=fake_orchestrator_run), \
-             patch("coco.tui.CocoApp.run"):
+             patch("coco.tui.CocoApp.run", fake_app_run):
             from coco.tui import run_tui
             run_tui("do a thing", "/tmp/whatever", "fake-model")
 
@@ -102,23 +379,78 @@ class TestTuiRunEntrypoint(unittest.TestCase):
         self.assertEqual(captured["model_name"], "fake-model")
         self.assertTrue(captured["on_event_is_callable"])
         self.assertIsInstance(captured["backend"], TUIQueueBackend)
+        # Process-global backend must be restored, not left pointing at a dead app.
+        self.assertIs(queue.get_backend(), self._original_backend)
 
-    def test_run_tui_returns_even_if_orchestrator_raises(self):
-        # If orchestrator.run blows up mid-task, the background thread must still post exit
-        # so app.run()/thread.join() (and cli.main()'s finally: memory.write_summary) are
-        # never blocked forever waiting on a task that already died.
-        with patch("coco.tui.orchestrator.run", side_effect=RuntimeError("boom")), \
+    def test_run_tui_surfaces_orchestrator_exceptions(self):
+        # A crash in the worker thread must not vanish behind the alternate screen; run_tui
+        # re-raises it on the main thread so cli.main() (and the user) actually sees it.
+        orchestrator_done = threading.Event()
+
+        def boom(*args, **kwargs):
+            orchestrator_done.set()
+            raise RuntimeError("boom")
+
+        def fake_app_run(self):
+            self._ui_ready.set()
+            orchestrator_done.wait(timeout=5)
+
+        with patch("coco.tui.orchestrator.run", side_effect=boom), \
+             patch("coco.tui.CocoApp.run", fake_app_run):
+            from coco.tui import run_tui
+            with self.assertRaises(RuntimeError):
+                run_tui("do a thing", "/tmp/whatever", "fake-model")
+
+        self.assertIs(queue.get_backend(), self._original_backend)
+
+    def test_run_tui_waits_for_the_ui_before_firing_events(self):
+        # Regression: on a resumed session plan_ready can fire in a single git call, before
+        # the UI is up, and would be dropped forever.
+        seen_ready = {}
+        orchestrator_done = threading.Event()
+
+        def fake_orchestrator_run(task_description, sandbox_root, model_name, memory=None, on_event=None):
+            seen_ready["ready"] = app_box["app"]._ui_ready.is_set()
+            orchestrator_done.set()
+
+        app_box = {}
+        original_init = CocoApp.__init__
+
+        def capturing_init(self, *args, **kwargs):
+            original_init(self, *args, **kwargs)
+            app_box["app"] = self
+
+        def fake_app_run(self):
+            time.sleep(0.05)  # UI takes a moment to come up
+            self._ui_ready.set()
+            orchestrator_done.wait(timeout=5)
+
+        with patch("coco.tui.orchestrator.run", side_effect=fake_orchestrator_run), \
+             patch("coco.tui.CocoApp.__init__", capturing_init), \
+             patch("coco.tui.CocoApp.run", fake_app_run):
+            from coco.tui import run_tui
+            run_tui("do a thing", "/tmp/whatever", "fake-model")
+
+        self.assertTrue(seen_ready["ready"])
+
+    def test_run_tui_does_not_hang_when_the_ui_never_comes_up(self):
+        # Bounded ready-wait backstop: no on_mount ever fires here.
+        with patch("coco.tui.UI_READY_TIMEOUT", 0.05), \
+             patch("coco.tui.orchestrator.run") as mock_run, \
              patch("coco.tui.CocoApp.run"):
             from coco.tui import run_tui
-            run_tui("do a thing", "/tmp/whatever", "fake-model")  # must return, not hang/raise
+            run_tui("do a thing", "/tmp/whatever", "fake-model")
+        # Either it ran or shutdown beat it; the contract here is only that we returned.
+        self.assertLessEqual(mock_run.call_count, 1)
 
     def test_handle_event_does_not_raise_when_app_is_not_running(self):
         # A background orchestrator thread may deliver an event after the app has already
         # exited (e.g. the user quit mid-task). call_from_thread raises RuntimeError in that
-        # case; handle_event must swallow it rather than letting it propagate out of the
-        # on_event callback and abort the orchestrator's background thread.
+        # case; the first such event must not propagate out of the on_event callback.
         app = CocoApp()
         app.handle_event("tool_call", name="read_file", args={"path": "x.py"}, result="ok")
+        # ...but it flags shutdown, so the run stops instead of mutating on invisibly.
+        self.assertTrue(app._shutting_down.is_set())
 
 
 if __name__ == "__main__":
