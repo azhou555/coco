@@ -49,14 +49,25 @@ def _read_plan(sandbox_root: str) -> list[dict] | None:
     return json.loads(blob)
 
 
-def has_unfinished_plan(sandbox_root: str) -> bool:
-    """True if the sandbox has a plan.md with at least one step not yet committed — the
-    entry-point's signal to resume rather than ask what to do (see coco/cli.py, coco/tui.py)."""
+def _read_valid_plan(sandbox_root: str) -> list[dict] | None:
+    """_read_plan, but treats an unparseable or wrong-shaped plan.md as no-plan-at-all rather
+    than raising or returning garbage — both the "should we prompt or resume" check and the
+    orchestrator's own resume path need this same leniency now that sandbox_root can be an
+    ordinary directory (e.g. the cwd default) that happens to contain an unrelated plan.md."""
     try:
         steps = _read_plan(sandbox_root)
     except json.JSONDecodeError:
-        return False
+        return None
     if not isinstance(steps, list) or not steps:
+        return None
+    return steps
+
+
+def has_unfinished_plan(sandbox_root: str) -> bool:
+    """True if the sandbox has a plan.md with at least one step not yet committed — the
+    entry-point's signal to resume rather than ask what to do (see coco/cli.py, coco/tui.py)."""
+    steps = _read_valid_plan(sandbox_root)
+    if steps is None:
         return False
     return git_ops.completed_step_count(sandbox_root) < len(steps)
 
@@ -64,7 +75,7 @@ def has_unfinished_plan(sandbox_root: str) -> bool:
 def run(task_description: str, sandbox_root: str, model_name: str, memory=None, on_event=None) -> None:
     git_ops.ensure_repo(sandbox_root)
 
-    steps = _read_plan(sandbox_root)
+    steps = _read_valid_plan(sandbox_root)
     if steps is not None:
         i = min(git_ops.completed_step_count(sandbox_root), len(steps))
     else:

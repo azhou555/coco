@@ -123,6 +123,31 @@ class TestEscalation(unittest.TestCase):
             self.assertEqual(git_ops.completed_step_count(root), 0)
 
 
+class TestForeignPlanMd(unittest.TestCase):
+    def test_run_generates_a_fresh_plan_when_plan_md_has_invalid_json(self):
+        # Regression: has_unfinished_plan safely returns False for a foreign/corrupt plan.md,
+        # but run() used to call the strict _read_plan directly and crash the moment it started
+        # for real. run() must treat this the same way: no plan, generate a fresh one, and
+        # overwrite the foreign file.
+        with tempfile.TemporaryDirectory() as root:
+            Path(root).joinpath("plan.md").write_text("some notes\n\n```json\nnot valid json\n```\n")
+
+            def fake_model(model_name, messages, tools):
+                if not tools:
+                    return _plan_response([{"step_description": "step one",
+                        "success_criteria": "true", "relevant_files": []}])
+                return _tool_call("finish", {"notes": "done"})
+
+            with patch("coco.orchestrator.call_model", fake_model), \
+                 patch("coco.subloop.call_model", fake_model):
+                orchestrator.run("do a thing", root, "fake-model")
+
+            self.assertEqual(git_ops.completed_step_count(root), 1)
+            written = orchestrator._read_plan(root)
+            self.assertEqual(written, [{"step_description": "step one",
+                "success_criteria": "true", "relevant_files": []}])
+
+
 class TestOrchestratorEvents(unittest.TestCase):
     def test_on_event_fires_plan_ready_step_start_step_result(self):
         events = []
