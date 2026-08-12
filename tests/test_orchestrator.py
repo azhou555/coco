@@ -149,5 +149,39 @@ class TestOrchestratorEvents(unittest.TestCase):
         self.assertEqual(events[2][1]["result"]["status"], "pass")
 
 
+class TestHasUnfinishedPlan(unittest.TestCase):
+    def test_false_when_no_plan_exists(self):
+        with tempfile.TemporaryDirectory() as root:
+            self.assertFalse(orchestrator.has_unfinished_plan(root))
+
+    def test_false_when_all_steps_are_completed(self):
+        with tempfile.TemporaryDirectory() as root:
+            git_ops.ensure_repo(root)
+            steps = [
+                {"step_description": "s1", "success_criteria": "true", "relevant_files": []},
+                {"step_description": "s2", "success_criteria": "true", "relevant_files": []},
+            ]
+            orchestrator._write_plan(root, steps)
+            Path(root).joinpath("file1.txt").write_text("s1")
+            git_ops.commit_step(root, "s1")
+            Path(root).joinpath("file2.txt").write_text("s2")
+            git_ops.commit_step(root, "s2")
+
+            self.assertFalse(orchestrator.has_unfinished_plan(root))
+
+    def test_true_when_steps_remain(self):
+        with tempfile.TemporaryDirectory() as root:
+            git_ops.ensure_repo(root)
+            steps = [
+                {"step_description": "s1", "success_criteria": "true", "relevant_files": []},
+                {"step_description": "s2", "success_criteria": "true", "relevant_files": []},
+            ]
+            orchestrator._write_plan(root, steps)
+            Path(root).joinpath("file1.txt").write_text("s1")
+            git_ops.commit_step(root, "s1")
+
+            self.assertTrue(orchestrator.has_unfinished_plan(root))
+
+
 if __name__ == "__main__":
     unittest.main()
