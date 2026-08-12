@@ -110,8 +110,11 @@ class CocoApp(App):
         try:
             if self._shutting_down.is_set():
                 return  # user quit before we started; don't touch the sandbox at all
+            task_description = self._resolve_initial_task()
+            if task_description is None:
+                return  # app went away before anyone answered the "what to do" prompt
             orchestrator.run(
-                self.task_description, self.sandbox_root, self.model_name,
+                task_description, self.sandbox_root, self.model_name,
                 memory=self.memory, on_event=self.handle_event,
             )
         except _ShutdownRequested:
@@ -129,6 +132,41 @@ class CocoApp(App):
                 self.call_from_thread(self.exit)
             except RuntimeError:
                 pass  # app isn't running (e.g. App.run() patched out in tests)
+
+    def _resolve_initial_task(self) -> str | None:
+        """Returns the task text to run with, or None if the run should not start at all —
+        the app already went away before anyone could answer the initial-task prompt."""
+        if self.task_description is not None:
+            return self.task_description
+        if orchestrator.has_unfinished_plan(self.sandbox_root):
+            # Resuming: run() ignores task_description for an existing plan, so any non-None
+            # string works — no prompt needed.
+            return ""
+        event = threading.Event()
+        box = {}
+        try:
+            self.call_from_thread(self._show_initial_task_prompt, event, box)
+        except RuntimeError:
+            return None  # app already gone
+        event.wait()
+        answer = box.get("answer")
+        if answer:
+            self.task_description = answer
+        return answer or None
+
+    def _show_initial_task_prompt(self, event, box) -> None:
+        if self.pending is not None:
+            raise RuntimeError("a prompt is already pending")
+        # No safe default task text exists; a forced shutdown while this is pending must abort
+        # starting the run rather than run with an empty task.
+        self.pending = {"kind": "initial_task", "event": event, "box": box, "failsafe": None}
+        self.query_one("#prompt-message", Static).update(
+            f"[{DIM_COLOR}]What would you like coco to do?[/]"
+        )
+        self.query_one("#prompt").styles.display = "block"
+        self._direction_input = Input(id="direction-input")
+        self.query_one("#prompt").mount(self._direction_input)
+        self._direction_input.focus()
 
     def handle_event(self, kind: str, **data) -> None:
         """Called from the orchestrator's thread — marshals onto the UI thread.
@@ -257,7 +295,7 @@ class CocoApp(App):
 
     def on_input_submitted(self, event) -> None:
         pending = self.pending
-        if pending is None or pending["kind"] != "direction":
+        if pending is None or pending["kind"] not in ("direction", "initial_task"):
             return
         pending["box"]["answer"] = event.value
         self._resolve_pending()

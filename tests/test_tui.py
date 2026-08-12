@@ -527,5 +527,65 @@ class TestTuiRunEntrypoint(unittest.TestCase):
         self.assertTrue(app._shutting_down.is_set())
 
 
+class TestTuiInitialTaskPrompt(unittest.IsolatedAsyncioTestCase):
+    async def test_prompts_for_task_when_none_given_and_no_plan_exists(self):
+        with tempfile.TemporaryDirectory() as root:
+            app = CocoApp(task_description=None, sandbox_root=root, model_name="fake-model")
+            async with app.run_test() as pilot:
+                result_box = {}
+
+                def worker():
+                    result_box["task"] = app._resolve_initial_task()
+
+                t = threading.Thread(target=worker)
+                t.start()
+                await _wait_for_pending(app, pilot)
+
+                self.assertEqual(app.pending["kind"], "initial_task")
+                prompt_text = str(app.query_one("#prompt-message").render())
+                self.assertIn("What would you like coco to do?", prompt_text)
+
+                app.query_one("#direction-input", Input).value = "build a widget"
+                await pilot.press("enter")
+                await _join(t, pilot)
+
+                self.assertEqual(result_box["task"], "build a widget")
+                self.assertEqual(app.task_description, "build a widget")
+
+    async def test_skips_prompt_and_resumes_when_an_unfinished_plan_exists(self):
+        from coco import orchestrator
+
+        with tempfile.TemporaryDirectory() as root:
+            git_ops.ensure_repo(root)
+            orchestrator._write_plan(root, [
+                {"step_description": "s1", "success_criteria": "true", "relevant_files": []},
+            ])
+
+            app = CocoApp(task_description=None, sandbox_root=root, model_name="fake-model")
+            async with app.run_test() as pilot:
+                result = app._resolve_initial_task()
+
+                self.assertEqual(result, "")
+                self.assertIsNone(app.pending)
+
+    async def test_returns_none_if_shutdown_fires_while_prompt_is_pending(self):
+        with tempfile.TemporaryDirectory() as root:
+            app = CocoApp(task_description=None, sandbox_root=root, model_name="fake-model")
+            async with app.run_test() as pilot:
+                result_box = {}
+
+                def worker():
+                    result_box["task"] = app._resolve_initial_task()
+
+                t = threading.Thread(target=worker)
+                t.start()
+                await _wait_for_pending(app, pilot)
+
+                app._begin_shutting_down()
+                await _join(t, pilot)
+
+                self.assertIsNone(result_box["task"])
+
+
 if __name__ == "__main__":
     unittest.main()
