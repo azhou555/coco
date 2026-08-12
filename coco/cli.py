@@ -1,7 +1,10 @@
-"""CLI-only invocation surface (DESIGN.md §9): blocks synchronously on the human-input queue,
-or (with --ui tui) on the TUI's own prompt bar instead.
+"""One-command invocation surface: `coco [task] [--sandbox-root PATH] [--model NAME] [--ui cli|tui]`.
+No subcommand — bare `coco` behaves like other in-terminal agent harnesses (claude, codex): it
+operates on the current directory, resumes an unfinished plan if one exists, and otherwise asks
+what to do (via stdin in --ui cli, via the TUI's own prompt bar in --ui tui, the default).
 """
 import argparse
+import os
 import uuid
 
 from . import orchestrator
@@ -12,32 +15,37 @@ DEFAULT_MODEL = "qwen2.5"
 
 def main() -> None:
     parser = argparse.ArgumentParser(prog="coco")
-    sub = parser.add_subparsers(dest="cmd", required=True)
-
-    run_parser = sub.add_parser("run", help="Run a task against a sandbox_root")
-    run_parser.add_argument("task", help="Task description")
-    run_parser.add_argument("--sandbox-root", required=True)
-    run_parser.add_argument("--model", default=DEFAULT_MODEL)
-    run_parser.add_argument("--ui", choices=["cli", "tui"], default="cli")
+    parser.add_argument("task", nargs="?", default=None, help="Task description")
+    parser.add_argument("--sandbox-root", default=None, help="Defaults to the current directory")
+    parser.add_argument("--model", default=DEFAULT_MODEL)
+    parser.add_argument("--ui", choices=["cli", "tui"], default="tui")
 
     args = parser.parse_args()
-    if args.cmd == "run":
-        session_id = uuid.uuid4().hex[:12]
-        memory = SessionMemory(args.sandbox_root, session_id)
-        try:
-            if args.ui == "tui":
-                # Imported lazily so the default (non-TUI) path never pays textual's import
-                # cost — it's the only non-stdlib dependency and only this branch needs it.
-                from .tui import run_tui
+    sandbox_root = args.sandbox_root or os.getcwd()
+    session_id = uuid.uuid4().hex[:12]
+    memory = SessionMemory(sandbox_root, session_id)
+    try:
+        task_description = args.task
+        if (
+            args.ui == "cli"
+            and task_description is None
+            and not orchestrator.has_unfinished_plan(sandbox_root)
+        ):
+            task_description = input("What would you like coco to do? ")
 
-                run_tui(args.task, args.sandbox_root, args.model, memory=memory)
-            else:
-                orchestrator.run(args.task, args.sandbox_root, args.model, memory=memory)
-        finally:
-            memory.write_summary(
-                plan_state=f"session {session_id} finished",
-                decisions=[], constraints=[], files_touched=[],
-            )
+        if args.ui == "tui":
+            # Imported lazily so --ui cli (and any code that just imports coco.cli) never
+            # pays textual's import cost, even though tui is the default UI.
+            from .tui import run_tui
+
+            run_tui(task_description, sandbox_root, args.model, memory=memory)
+        else:
+            orchestrator.run(task_description, sandbox_root, args.model, memory=memory)
+    finally:
+        memory.write_summary(
+            plan_state=f"session {session_id} finished",
+            decisions=[], constraints=[], files_touched=[],
+        )
 
 
 if __name__ == "__main__":
