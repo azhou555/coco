@@ -22,6 +22,7 @@ def main() -> None:
 
     args = parser.parse_args()
     sandbox_root = args.sandbox_root or os.getcwd()
+    print(f"coco: working in {sandbox_root}")
     session_id = uuid.uuid4().hex[:12]
     memory = SessionMemory(sandbox_root, session_id)
     try:
@@ -31,7 +32,9 @@ def main() -> None:
             and task_description is None
             and not orchestrator.has_unfinished_plan(sandbox_root)
         ):
-            task_description = input("What would you like coco to do? ")
+            task_description = input("What would you like coco to do? ").strip()
+            if not task_description:
+                return
 
         if args.ui == "tui":
             # Imported lazily so --ui cli (and any code that just imports coco.cli) never

@@ -91,6 +91,31 @@ class TestCli(unittest.TestCase):
         task, _, _ = mock_run_tui.call_args[0]
         self.assertIsNone(task)
 
+    def test_cli_mode_does_not_run_orchestrator_when_input_is_empty(self):
+        # Empty (or whitespace-only) stdin input must not be handed to orchestrator.run as an
+        # empty task description, and no UI should be launched either.
+        with tempfile.TemporaryDirectory() as root, \
+             patch("coco.orchestrator.run") as mock_run, \
+             patch("builtins.input", return_value="   ") as mock_input, \
+             patch.object(sys, "argv", ["coco", "--sandbox-root", root, "--ui", "cli"]):
+            cli.main()
+
+        mock_input.assert_called_once()
+        mock_run.assert_not_called()
+
+    def test_summary_still_written_when_input_is_empty(self):
+        # The finally block (memory.write_summary) must still run even though main() returns
+        # early on empty input.
+        with tempfile.TemporaryDirectory() as root, \
+             patch("coco.orchestrator.run") as mock_run, \
+             patch("builtins.input", return_value="") as mock_input, \
+             patch.object(sys, "argv", ["coco", "--sandbox-root", root, "--ui", "cli"]):
+            cli.main()
+
+            mock_run.assert_not_called()
+            summaries = list((Path(root) / ".mem" / "sessions").glob("*.md"))
+            self.assertEqual(len(summaries), 1)
+
     def test_summary_written_even_if_orchestrator_raises(self):
         # The finally block must not be skipped just because the run blew up mid-task —
         # otherwise a crashed session leaves no .mem/ trace at all to debug from.

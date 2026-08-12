@@ -52,8 +52,11 @@ def _read_plan(sandbox_root: str) -> list[dict] | None:
 def has_unfinished_plan(sandbox_root: str) -> bool:
     """True if the sandbox has a plan.md with at least one step not yet committed — the
     entry-point's signal to resume rather than ask what to do (see coco/cli.py, coco/tui.py)."""
-    steps = _read_plan(sandbox_root)
-    if steps is None:
+    try:
+        steps = _read_plan(sandbox_root)
+    except json.JSONDecodeError:
+        return False
+    if not isinstance(steps, list) or not steps:
         return False
     return git_ops.completed_step_count(sandbox_root) < len(steps)
 

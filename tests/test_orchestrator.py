@@ -182,6 +182,26 @@ class TestHasUnfinishedPlan(unittest.TestCase):
 
             self.assertTrue(orchestrator.has_unfinished_plan(root))
 
+    def test_false_when_plan_md_has_invalid_json_after_the_fence(self):
+        # --sandbox-root now defaults to cwd, so a bare `coco` in an ordinary directory that
+        # happens to contain an unrelated plan.md must not raise on garbage JSON.
+        with tempfile.TemporaryDirectory() as root:
+            Path(root).joinpath("plan.md").write_text("some notes\n\n```json\nnot valid json\n```\n")
+
+            self.assertFalse(orchestrator.has_unfinished_plan(root))
+
+    def test_false_when_plan_md_json_is_not_a_list(self):
+        with tempfile.TemporaryDirectory() as root:
+            Path(root).joinpath("plan.md").write_text('notes\n\n```json\n{"a": 1}\n```\n')
+
+            self.assertFalse(orchestrator.has_unfinished_plan(root))
+
+    def test_false_when_plan_md_json_is_an_empty_list(self):
+        with tempfile.TemporaryDirectory() as root:
+            Path(root).joinpath("plan.md").write_text("notes\n\n```json\n[]\n```\n")
+
+            self.assertFalse(orchestrator.has_unfinished_plan(root))
+
 
 if __name__ == "__main__":
     unittest.main()

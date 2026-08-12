@@ -1,5 +1,5 @@
-"""textual-based live TUI (docs/superpowers/specs/2026-08-11-tui-design.md). Opted into with
-`coco run ... --ui tui`; default CLI behavior is untouched.
+"""textual-based live TUI (docs/superpowers/specs/2026-08-11-tui-design.md). Opted out of with
+`--ui cli`; tui is the default.
 
 Threading model: the UI thread owns the screen, a daemon worker thread runs orchestrator.run.
 Two threading.Events coordinate them:
@@ -136,6 +136,8 @@ class CocoApp(App):
     def _resolve_initial_task(self) -> str | None:
         """Returns the task text to run with, or None if the run should not start at all —
         the app already went away before anyone could answer the initial-task prompt."""
+        if self._shutting_down.is_set():
+            return None
         if self.task_description is not None:
             return self.task_description
         if orchestrator.has_unfinished_plan(self.sandbox_root):
@@ -296,6 +298,10 @@ class CocoApp(App):
     def on_input_submitted(self, event) -> None:
         pending = self.pending
         if pending is None or pending["kind"] not in ("direction", "initial_task"):
+            return
+        if pending["kind"] == "initial_task" and not event.value.strip():
+            # An accidental empty enter on "what would you like coco to do?" should re-prompt,
+            # not be treated as an abort signal (there's no safe default task text either way).
             return
         pending["box"]["answer"] = event.value
         self._resolve_pending()

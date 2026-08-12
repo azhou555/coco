@@ -517,6 +517,31 @@ class TestTuiRunEntrypoint(unittest.TestCase):
         # Either it ran or shutdown beat it; the contract here is only that we returned.
         self.assertLessEqual(mock_run.call_count, 1)
 
+    def test_run_tui_passes_empty_string_task_on_resume_not_none(self):
+        # Regression: CocoApp._resolve_initial_task() returns "" (not None) when resuming an
+        # unfinished plan. This must reach orchestrator.run as "" — a regression back to
+        # passing self.task_description directly would send None instead, since the app was
+        # constructed with task_description=None.
+        with tempfile.TemporaryDirectory() as root:
+            git_ops.ensure_repo(root)
+            from coco import orchestrator
+            orchestrator._write_plan(root, [
+                {"step_description": "s1", "success_criteria": "true", "relevant_files": []},
+            ])
+
+            captured = {}
+
+            def fake_orchestrator_run(task_description, sandbox_root, model_name, memory=None, on_event=None):
+                captured["task_description"] = task_description
+
+            with patch("coco.tui.orchestrator.run", side_effect=fake_orchestrator_run):
+                app = CocoApp(task_description=None, sandbox_root=root, model_name="fake-model")
+                app._ui_ready.set()  # UI already up; skip the ready-wait
+                app._run_orchestrator()
+
+            self.assertIn("task_description", captured)
+            self.assertEqual(captured["task_description"], "")
+
     def test_handle_event_does_not_raise_when_app_is_not_running(self):
         # A background orchestrator thread may deliver an event after the app has already
         # exited (e.g. the user quit mid-task). call_from_thread raises RuntimeError in that
@@ -551,6 +576,34 @@ class TestTuiInitialTaskPrompt(unittest.IsolatedAsyncioTestCase):
 
                 self.assertEqual(result_box["task"], "build a widget")
                 self.assertEqual(app.task_description, "build a widget")
+
+    async def test_empty_submission_leaves_the_initial_task_prompt_pending(self):
+        # An accidental empty enter on "what would you like coco to do?" must re-prompt, not
+        # be treated as an abort — there's no safe default task text to run with.
+        with tempfile.TemporaryDirectory() as root:
+            app = CocoApp(task_description=None, sandbox_root=root, model_name="fake-model")
+            async with app.run_test() as pilot:
+                result_box = {}
+
+                def worker():
+                    result_box["task"] = app._resolve_initial_task()
+
+                t = threading.Thread(target=worker)
+                t.start()
+                await _wait_for_pending(app, pilot)
+
+                app.query_one("#direction-input", Input).value = "   "
+                await pilot.press("enter")
+                await pilot.pause()
+
+                self.assertIsNotNone(app.pending)
+                self.assertEqual(app.pending["kind"], "initial_task")
+
+                app.query_one("#direction-input", Input).value = "build a widget"
+                await pilot.press("enter")
+                await _join(t, pilot)
+
+                self.assertEqual(result_box["task"], "build a widget")
 
     async def test_skips_prompt_and_resumes_when_an_unfinished_plan_exists(self):
         from coco import orchestrator
