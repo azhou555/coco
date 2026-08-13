@@ -10,14 +10,17 @@ import uuid
 from . import orchestrator
 from .memory import SessionMemory
 
-DEFAULT_MODEL = "qwen2.5"
+DEFAULT_MODEL = None  # None: TUI prompts a model picker; --ui cli requires --model explicitly
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(prog="coco")
     parser.add_argument("task", nargs="?", default=None, help="Task description")
     parser.add_argument("--sandbox-root", default=None, help="Defaults to the current directory")
-    parser.add_argument("--model", default=DEFAULT_MODEL)
+    parser.add_argument(
+        "--model", default=DEFAULT_MODEL,
+        help="Optional override; omit to pick interactively in the TUI",
+    )
     parser.add_argument("--ui", choices=["cli", "tui"], default="tui")
 
     args = parser.parse_args()

@@ -15,9 +15,10 @@ import threading
 from rich.markup import escape as _escape_markup
 from textual.app import App, ComposeResult
 from textual.containers import Vertical
-from textual.widgets import Input, RichLog, Static
+from textual.widgets import Input, OptionList, RichLog, Static
+from textual.widgets.option_list import Option
 
-from . import orchestrator, queue
+from . import model, orchestrator, queue
 
 PASS_COLOR = "#3f8f5c"
 CURRENT_COLOR = "#59a5ff"
@@ -29,6 +30,14 @@ CURRENT_NAME_COLOR = "#dde1ea"
 
 # How long the worker waits for the UI to come up before starting anyway. Bounded so a test
 # that patches out App.run() (so on_mount never fires) still terminates instead of hanging.
+# Flush a partial model-response line even without a newline once it's this long, so a very
+# long unbroken line of streamed text doesn't sit invisible in the buffer indefinitely.
+MODEL_BUFFER_FLUSH_CHARS = 200
+
+# OpenRouter's catalog runs to hundreds of entries; cap how many the search picker renders at
+# once so filtering stays cheap and the list stays scrollable rather than overwhelming.
+MODEL_SEARCH_RESULT_CAP = 50
+
 UI_READY_TIMEOUT = 2.0
 # Backstop for joining the worker after the app exits; the shutdown event should already have
 # unblocked it, so this only matters if the worker is wedged in something uninterruptible.
@@ -46,27 +55,40 @@ class _ShutdownRequested(Exception):
 
 
 class CocoApp(App):
+    BINDINGS = [("m", "switch_model", "model")]
+
     CSS = """
     Screen { background: #12141a; color: #aab0c2; }
     #steps { padding: 1 2; height: auto; }
     #log { padding: 1 2; height: 1fr; background: #12141a; scrollbar-size: 0 0; }
     #prompt { padding: 1 2; height: auto; display: none; background: #12141a; }
     #prompt-message { height: auto; }
+    #model-option-list { max-height: 12; }
+    #model-option-list > .option-list--option-highlighted {
+        color: #12141a;
+        background: #59a5ff;
+    }
     """
 
     def __init__(self, task_description=None, sandbox_root=None, model_name=None, memory=None):
         super().__init__()
         self.task_description = task_description
         self.sandbox_root = sandbox_root
-        self.model_name = model_name
+        # --model (a bare string) always wins when given; otherwise fall back to whatever was
+        # last picked via the TUI in a previous session, so a saved model means startup never
+        # re-prompts — only a genuinely first-ever run (or a cleared config) does.
+        self.model_selection = model.ModelSelection(model_name or model.load_last_model())
         self.memory = memory
         self.steps: list[dict] = []
         # -1, not 0: no step is running until step_start actually arrives, so plan_ready alone
         # must not light step 0 up as "running".
         self.current_index: int = -1
         self._step_statuses: dict[int, str] = {}
+        self._model_buffer = ""
         self.pending = None
         self._direction_input = None
+        self._model_search_input = None
+        self._model_option_list = None
         self._error: BaseException | None = None
         self._ui_ready = threading.Event()
         self._shutting_down = threading.Event()
@@ -113,8 +135,10 @@ class CocoApp(App):
             task_description = self._resolve_initial_task()
             if task_description is None:
                 return  # app went away before anyone answered the "what to do" prompt
+            if not self._resolve_initial_model():
+                return  # no model available/chosen; self._error is already set
             orchestrator.run(
-                task_description, self.sandbox_root, self.model_name,
+                task_description, self.sandbox_root, self.model_selection,
                 memory=self.memory, on_event=self.handle_event,
             )
         except _ShutdownRequested:
@@ -156,6 +180,115 @@ class CocoApp(App):
             self.task_description = answer
         return answer or None
 
+    def _resolve_initial_model(self) -> bool:
+        """True once model_selection.current is set (already given via --model, or just picked).
+        False if no model is available at all — the run must not start."""
+        if self.model_selection.current is not None:
+            return True
+        chosen = self._pick_model(failsafe=None)
+        if chosen is None:
+            self._error = model.ModelUnavailableError("no model available to run with")
+            return False
+        self.model_selection.current = chosen
+        return True
+
+    def _pick_model(self, failsafe):
+        """Blocks the calling thread until a provider+model is chosen. Safe to call from the
+        orchestrator's worker thread (startup) or from a throwaway one spawned for a mid-run
+        switch (action_switch_model)."""
+        provider = self._block_for_answer(
+            "model_pick", "Choose a provider:",
+            {"1": "ollama", "2": "openrouter"}, {"1": "ollama", "2": "openrouter"},
+            accent_key="1", failsafe=None,
+        )
+        if provider is None:
+            return failsafe
+        chosen = (
+            self._pick_openrouter_model(failsafe) if provider == "openrouter"
+            else self._pick_ollama_model(failsafe)
+        )
+        if chosen is not None:
+            model.save_last_model(chosen)
+        return chosen
+
+    def _pick_ollama_model(self, failsafe):
+        try:
+            models = model.list_ollama_models()
+        except model.ModelUnavailableError:
+            return failsafe
+        if not models:
+            return failsafe
+        key_map = {str(i): name for i, name in enumerate(models, start=1)}
+        chosen = self._block_for_answer(
+            "model_pick", "Choose a model:", key_map, key_map, accent_key="1", failsafe=None,
+        )
+        return model.ModelRef("ollama", chosen) if chosen is not None else failsafe
+
+    def _pick_openrouter_model(self, failsafe):
+        try:
+            models = model.list_openrouter_models()
+        except model.ModelUnavailableError:
+            return failsafe
+        if not models:
+            return failsafe
+        if self._shutting_down.is_set():
+            return failsafe
+        event = threading.Event()
+        box = {}
+        try:
+            self.call_from_thread(self._show_model_search_prompt, models, event, box, failsafe)
+        except RuntimeError:
+            return failsafe  # app gone; nobody can answer
+        event.wait()
+        chosen_id = box.get("answer")
+        return model.ModelRef("openrouter", chosen_id) if chosen_id is not None else failsafe
+
+    def action_switch_model(self) -> None:
+        if self.pending is not None or self._shutting_down.is_set():
+            return
+        self.run_worker(self._switch_model_worker, thread=True)
+
+    def _switch_model_worker(self) -> None:
+        self.model_selection.current = self._pick_model(failsafe=self.model_selection.current)
+
+    def _show_model_search_prompt(self, models, event, box, failsafe) -> None:
+        if self.pending is not None:
+            raise RuntimeError("a prompt is already pending")
+        self.pending = {
+            "kind": "model_search", "event": event, "box": box, "failsafe": failsafe,
+            "models": models,
+        }
+        self.query_one("#prompt-message", Static).update(
+            f"[{DIM_COLOR}]Search a model (↑↓ + enter):[/]"
+        )
+        self.query_one("#prompt").styles.display = "block"
+        self._model_search_input = Input(id="model-search-input")
+        self._model_option_list = OptionList(id="model-option-list")
+        self.query_one("#prompt").mount(self._model_search_input)
+        self.query_one("#prompt").mount(self._model_option_list)
+        self._filter_model_options("")
+        self._model_search_input.focus()
+
+    def _filter_model_options(self, query: str) -> None:
+        models = self.pending["models"]
+        query = query.lower()
+        matches = [
+            m for m in models if query in m["id"].lower() or query in m.get("name", "").lower()
+        ][:MODEL_SEARCH_RESULT_CAP]
+        self._model_option_list.clear_options()
+        self._model_option_list.add_options([Option(m["id"], id=m["id"]) for m in matches])
+        if matches:
+            # OptionList doesn't auto-highlight after add_options(); without this, enter on a
+            # freshly (re)filtered list has nothing to select until the user manually navigates.
+            self._model_option_list.highlighted = 0
+
+    def _select_highlighted_model(self) -> None:
+        option = self._model_option_list.highlighted_option
+        if option is None:
+            return  # no matches for the current query; stay pending, let the user keep typing
+        self.pending["box"]["answer"] = option.id
+        self._resolve_pending()
+
     def _show_initial_task_prompt(self, event, box) -> None:
         if self.pending is not None:
             raise RuntimeError("a prompt is already pending")
@@ -187,6 +320,10 @@ class CocoApp(App):
 
     def _apply_event(self, kind: str, data: dict) -> None:
         """Same-thread event application. Safe to call directly in tests."""
+        if kind != "model_token" and self._model_buffer:
+            # A token fragment must not get silently dropped when a tool call or step
+            # transition follows it before the buffer would otherwise flush.
+            self._flush_model_buffer()
         if kind == "plan_ready":
             self.steps = data["steps"]
             self._render_steps()
@@ -205,10 +342,25 @@ class CocoApp(App):
                 f"[{DIM_COLOR}]{_escape_markup(str(data['args']))}[/] "
                 f"[{DIM_COLOR}]{_escape_markup(str(data['result'])[:80])}[/]"
             )
+        elif kind == "model_token":
+            self._model_buffer += data["text"]
+            while "\n" in self._model_buffer:
+                line, self._model_buffer = self._model_buffer.split("\n", 1)
+                self._write_model_line(line)
+            if len(self._model_buffer) > MODEL_BUFFER_FLUSH_CHARS:
+                self._flush_model_buffer()
         elif kind == "resource_violation":
             self.query_one("#log", RichLog).write(
                 f"[{FAIL_COLOR}]resource violation: {_escape_markup(data['message'])}[/]"
             )
+
+    def _write_model_line(self, text: str) -> None:
+        self.query_one("#log", RichLog).write(f"[{DIM_COLOR}]{_escape_markup(text)}[/]")
+
+    def _flush_model_buffer(self) -> None:
+        if self._model_buffer:
+            self._write_model_line(self._model_buffer)
+            self._model_buffer = ""
 
     def ask_review(self, rule_name: str, details: str) -> str:
         return self._block_for_answer(
@@ -295,9 +447,29 @@ class CocoApp(App):
         self.query_one("#prompt").mount(self._direction_input)
         self._direction_input.focus()
 
+    def on_input_changed(self, event) -> None:
+        pending = self.pending
+        if pending is None or pending["kind"] != "model_search":
+            return
+        self._filter_model_options(event.value)
+
+    def on_option_list_option_selected(self, event) -> None:
+        # Fires on a click, and on enter once focus has moved to the list itself (e.g. after
+        # an arrow key) — neither of those goes through the search Input's on_input_submitted.
+        pending = self.pending
+        if pending is None or pending["kind"] != "model_search":
+            return
+        pending["box"]["answer"] = event.option.id
+        self._resolve_pending()
+
     def on_input_submitted(self, event) -> None:
         pending = self.pending
-        if pending is None or pending["kind"] not in ("direction", "initial_task"):
+        if pending is None:
+            return
+        if pending["kind"] == "model_search":
+            self._select_highlighted_model()
+            return
+        if pending["kind"] not in ("direction", "initial_task"):
             return
         if pending["kind"] == "initial_task" and not event.value.strip():
             # An accidental empty enter on "what would you like coco to do?" should re-prompt,
@@ -308,7 +480,15 @@ class CocoApp(App):
 
     def on_key(self, event) -> None:
         pending = self.pending
-        if pending is None or pending["kind"] not in ("review", "extend"):
+        if pending is None:
+            return
+        if pending["kind"] == "model_search":
+            if event.key == "up":
+                self._model_option_list.action_cursor_up()
+            elif event.key == "down":
+                self._model_option_list.action_cursor_down()
+            return
+        if pending["kind"] not in ("review", "extend", "model_pick"):
             return
         key_map = pending["key_map"]
         if event.key in key_map:
@@ -326,6 +506,11 @@ class CocoApp(App):
         if self._direction_input is not None:
             self._direction_input.remove()
             self._direction_input = None
+        if self._model_search_input is not None:
+            self._model_search_input.remove()
+            self._model_option_list.remove()
+            self._model_search_input = None
+            self._model_option_list = None
         pending["event"].set()
 
     def _render_steps(self) -> None:

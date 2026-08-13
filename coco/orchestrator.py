@@ -19,12 +19,18 @@ PLAN_PROMPT = (
 )
 
 
-def _generate_plan(model_name: str, task_description: str) -> list[dict]:
+def _generate_plan(model_name: str, task_description: str, on_event=None) -> list[dict]:
     messages = [
         {"role": "system", "content": PLAN_PROMPT},
         {"role": "user", "content": task_description},
     ]
-    response = call_model(model_name, messages, tools=[])
+    if on_event is None:
+        response = call_model(model_name, messages, tools=[])
+    else:
+        response = call_model(
+            model_name, messages, tools=[],
+            on_token=lambda text: on_event("model_token", text=text),
+        )
     return json.loads(response["content"])
 
 
@@ -79,7 +85,7 @@ def run(task_description: str, sandbox_root: str, model_name: str, memory=None, 
     if steps is not None:
         i = min(git_ops.completed_step_count(sandbox_root), len(steps))
     else:
-        steps = _generate_plan(model_name, task_description)
+        steps = _generate_plan(model_name, task_description, on_event=on_event)
         _write_plan(sandbox_root, steps)
         i = 0
     if on_event is not None:
@@ -110,7 +116,7 @@ def run(task_description: str, sandbox_root: str, model_name: str, memory=None, 
                 return
             replans += 1
             remaining_task = f"{task_description}\n\nRemaining work starting from: {step['step_description']}"
-            steps = steps[:i] + _generate_plan(model_name, remaining_task)
+            steps = steps[:i] + _generate_plan(model_name, remaining_task, on_event=on_event)
             _write_plan(sandbox_root, steps)
             if on_event is not None:
                 on_event("plan_ready", steps=steps)

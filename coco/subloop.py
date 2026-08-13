@@ -88,7 +88,13 @@ def run_step(sandbox_root: str, model_name: str, step: dict, memory=None, on_eve
 
     resource_violation = None
     for _ in range(MAX_SUBLOOP_TURNS):
-        response = call_model(model_name, messages, TOOL_SCHEMAS)
+        if on_event is None:
+            response = call_model(model_name, messages, TOOL_SCHEMAS)
+        else:
+            response = call_model(
+                model_name, messages, TOOL_SCHEMAS,
+                on_token=lambda text: on_event("model_token", text=text),
+            )
         messages.append(response)
         tool_calls = response.get("tool_calls") or []
         if not tool_calls:

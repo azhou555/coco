@@ -152,7 +152,7 @@ class TestOrchestratorEvents(unittest.TestCase):
     def test_on_event_fires_plan_ready_step_start_step_result(self):
         events = []
 
-        def fake_generate_plan(model_name, task_description):
+        def fake_generate_plan(model_name, task_description, on_event=None):
             return [
                 {"step_description": "step one", "success_criteria": "true", "relevant_files": []},
             ]

@@ -7,7 +7,7 @@ from unittest.mock import patch
 
 from textual.widgets import Input, Static
 
-from coco import git_ops, queue, subloop
+from coco import git_ops, model, queue, subloop
 from coco.tui import CocoApp, TUIQueueBackend
 
 
@@ -450,7 +450,7 @@ class TestTuiRunEntrypoint(unittest.TestCase):
 
         self.assertEqual(captured["task_description"], "do a thing")
         self.assertEqual(captured["sandbox_root"], "/tmp/whatever")
-        self.assertEqual(captured["model_name"], "fake-model")
+        self.assertEqual(captured["model_name"](), "fake-model")
         self.assertTrue(captured["on_event_is_callable"])
         self.assertIsInstance(captured["backend"], TUIQueueBackend)
         # Process-global backend must be restored, not left pointing at a dead app.
@@ -638,6 +638,237 @@ class TestTuiInitialTaskPrompt(unittest.IsolatedAsyncioTestCase):
                 await _join(t, pilot)
 
                 self.assertIsNone(result_box["task"])
+
+
+class TestModelTokenLog(unittest.IsolatedAsyncioTestCase):
+    async def test_content_flushes_to_the_log_on_newline(self):
+        app = CocoApp()
+        async with app.run_test():
+            app._apply_event("model_token", {"text": "hello "})
+            app._apply_event("model_token", {"text": "world\n"})
+            self.assertEqual(_log_text(app), "hello world")
+            self.assertEqual(app._model_buffer, "")
+
+    async def test_long_unbroken_text_flushes_without_a_newline(self):
+        from coco.tui import MODEL_BUFFER_FLUSH_CHARS
+
+        app = CocoApp()
+        async with app.run_test():
+            app._apply_event("model_token", {"text": "x" * (MODEL_BUFFER_FLUSH_CHARS + 1)})
+            self.assertIn("x", _log_text(app))
+            self.assertEqual(app._model_buffer, "")
+
+    async def test_pending_fragment_flushes_before_a_tool_call_event(self):
+        # A token fragment with no trailing newline must not be silently dropped when a
+        # tool_call (or any other non-model_token event) arrives before it would flush itself.
+        app = CocoApp()
+        async with app.run_test():
+            app._apply_event("model_token", {"text": "thinking about it"})
+            app._apply_event("tool_call", {"name": "read_file", "args": {"path": "x.py"}, "result": "ok"})
+            log = _log_text(app)
+            self.assertIn("thinking about it", log)
+            self.assertIn("read_file", log)
+            self.assertEqual(app._model_buffer, "")
+
+
+class _IsolatedLastModelPath(unittest.IsolatedAsyncioTestCase):
+    """Redirects model.LAST_MODEL_PATH into a throwaway temp dir for the duration of each test —
+    otherwise a real _pick_model call here would read/write the developer's actual
+    ~/.config/coco/model.json, both polluting later tests and mutating real machine state."""
+
+    def setUp(self):
+        self._tmp_config = tempfile.TemporaryDirectory()
+        self._model_path_patcher = patch.object(
+            model, "LAST_MODEL_PATH", Path(self._tmp_config.name) / "model.json"
+        )
+        self._model_path_patcher.start()
+
+    def tearDown(self):
+        self._model_path_patcher.stop()
+        self._tmp_config.cleanup()
+
+
+class TestModelPicker(_IsolatedLastModelPath):
+    async def test_startup_skips_the_prompt_when_a_model_was_saved_from_a_previous_session(self):
+        saved = model.ModelRef("openrouter", "anthropic/claude-3.5-sonnet")
+        model.save_last_model(saved)
+        with tempfile.TemporaryDirectory() as root:
+            captured = {}
+
+            def fake_orchestrator_run(task_description, sandbox_root, model_selection, memory=None, on_event=None):
+                captured["model"] = model_selection.current
+
+            # A fresh CocoApp — as if this were a brand new `coco` invocation — with no
+            # --model given at all. It must pick up last session's choice, not re-prompt.
+            app = CocoApp(task_description="do a thing", sandbox_root=root, model_name=None)
+            async with app.run_test() as pilot:
+                with patch("coco.tui.model.list_ollama_models") as mock_list_ollama, \
+                     patch("coco.tui.model.list_openrouter_models") as mock_list_openrouter, \
+                     patch("coco.tui.orchestrator.run", side_effect=fake_orchestrator_run):
+                    t = threading.Thread(target=app._run_orchestrator)
+                    t.start()
+                    await _join(t, pilot)
+
+            mock_list_ollama.assert_not_called()
+            mock_list_openrouter.assert_not_called()
+            self.assertIsNone(app.pending)
+            self.assertEqual(captured["model"], saved)
+
+    async def test_startup_prompts_when_no_model_given_and_feeds_the_chosen_model_to_run(self):
+        with tempfile.TemporaryDirectory() as root:
+            captured = {}
+
+            def fake_orchestrator_run(task_description, sandbox_root, model_selection, memory=None, on_event=None):
+                captured["model"] = model_selection.current
+
+            app = CocoApp(task_description="do a thing", sandbox_root=root, model_name=None)
+            async with app.run_test() as pilot:
+                with patch("coco.tui.model.list_ollama_models", return_value=["glm-4.7-flash", "qwen3:8b"]), \
+                     patch("coco.tui.orchestrator.run", side_effect=fake_orchestrator_run):
+                    t = threading.Thread(target=app._run_orchestrator)
+                    t.start()
+                    await _wait_for_pending(app, pilot)
+
+                    self.assertEqual(app.pending["kind"], "model_pick")
+                    prompt_text = str(app.query_one("#prompt-message").render())
+                    self.assertIn("Choose a provider", prompt_text)
+                    await pilot.press("1")  # ollama
+
+                    await _wait_for_pending(app, pilot)
+                    self.assertEqual(app.pending["kind"], "model_pick")
+                    prompt_text = str(app.query_one("#prompt-message").render())
+                    self.assertIn("qwen3:8b", prompt_text)
+                    await pilot.press("2")
+                    await _join(t, pilot)
+
+            self.assertEqual(app.model_selection.current, model.ModelRef("ollama", "qwen3:8b"))
+            self.assertEqual(captured["model"], model.ModelRef("ollama", "qwen3:8b"))
+
+    async def test_skips_the_prompt_when_model_was_already_given(self):
+        with tempfile.TemporaryDirectory() as root:
+            app = CocoApp(task_description="do a thing", sandbox_root=root, model_name="fake-model")
+            async with app.run_test() as pilot:
+                with patch("coco.tui.model.list_ollama_models") as mock_list, \
+                     patch("coco.tui.orchestrator.run"):
+                    t = threading.Thread(target=app._run_orchestrator)
+                    t.start()
+                    await _join(t, pilot)
+
+            mock_list.assert_not_called()
+
+    async def test_no_models_available_sets_error_and_does_not_start_the_run(self):
+        from coco import model
+
+        with tempfile.TemporaryDirectory() as root:
+            app = CocoApp(task_description="do a thing", sandbox_root=root, model_name=None)
+            async with app.run_test() as pilot:
+                with patch("coco.tui.model.list_ollama_models", side_effect=model.ModelUnavailableError("no ollama")), \
+                     patch("coco.tui.orchestrator.run") as mock_run:
+                    t = threading.Thread(target=app._run_orchestrator)
+                    t.start()
+                    await _wait_for_pending(app, pilot)
+                    await pilot.press("1")  # ollama; list_ollama_models raises inside the pick
+                    await _join(t, pilot)
+
+            mock_run.assert_not_called()
+            self.assertIsInstance(app._error, model.ModelUnavailableError)
+
+
+class TestOpenRouterModelPicker(_IsolatedLastModelPath):
+    async def test_search_narrows_the_list_and_enter_selects_the_highlighted_match(self):
+        from coco import model
+
+        catalog = [
+            {"id": "anthropic/claude-3.5-sonnet", "name": "Claude 3.5 Sonnet"},
+            {"id": "openai/gpt-4o", "name": "GPT-4o"},
+            {"id": "google/gemini-2.0-flash", "name": "Gemini 2.0 Flash"},
+        ]
+        with tempfile.TemporaryDirectory() as root:
+            captured = {}
+
+            def fake_orchestrator_run(task_description, sandbox_root, model_selection, memory=None, on_event=None):
+                captured["model"] = model_selection.current
+
+            app = CocoApp(task_description="do a thing", sandbox_root=root, model_name=None)
+            async with app.run_test() as pilot:
+                with patch("coco.tui.model.list_openrouter_models", return_value=catalog), \
+                     patch("coco.tui.orchestrator.run", side_effect=fake_orchestrator_run):
+                    t = threading.Thread(target=app._run_orchestrator)
+                    t.start()
+                    await _wait_for_pending(app, pilot)
+                    await pilot.press("2")  # openrouter
+
+                    await _wait_for_pending(app, pilot)
+                    self.assertEqual(app.pending["kind"], "model_search")
+
+                    app.query_one("#model-search-input", Input).value = "claude"
+                    await pilot.pause()
+                    from textual.widgets import OptionList
+                    option_list = app.query_one("#model-option-list", OptionList)
+                    self.assertEqual(option_list.option_count, 1)
+                    self.assertEqual(option_list.get_option_at_index(0).id, "anthropic/claude-3.5-sonnet")
+
+                    await pilot.press("enter")
+                    await _join(t, pilot)
+
+            expected = model.ModelRef("openrouter", "anthropic/claude-3.5-sonnet")
+            self.assertEqual(app.model_selection.current, expected)
+            self.assertEqual(captured["model"], expected)
+
+    async def test_enter_with_no_matches_stays_pending(self):
+        catalog = [{"id": "openai/gpt-4o", "name": "GPT-4o"}]
+        with tempfile.TemporaryDirectory() as root:
+            app = CocoApp(task_description="do a thing", sandbox_root=root, model_name="qwen3:8b")
+            async with app.run_test() as pilot:
+                with patch("coco.tui.model.list_openrouter_models", return_value=catalog):
+                    await pilot.press("m")
+                    await _wait_for_pending(app, pilot)
+                    await pilot.press("2")  # openrouter
+                    await _wait_for_pending(app, pilot)
+
+                    app.query_one("#model-search-input", Input).value = "nothing matches this"
+                    await pilot.pause()
+                    await pilot.press("enter")
+                    await pilot.pause()
+
+                    self.assertIsNotNone(app.pending)
+                    self.assertEqual(app.pending["kind"], "model_search")
+
+
+class TestMidRunModelSwitch(_IsolatedLastModelPath):
+    async def test_m_key_opens_a_picker_and_updates_the_selection(self):
+        from coco import model
+
+        with tempfile.TemporaryDirectory() as root:
+            app = CocoApp(task_description="do a thing", sandbox_root=root, model_name="qwen3:8b")
+            async with app.run_test() as pilot:
+                with patch("coco.tui.model.list_ollama_models", return_value=["glm-4.7-flash", "qwen3:8b"]):
+                    await pilot.press("m")
+                    await _wait_for_pending(app, pilot)
+
+                    self.assertEqual(app.pending["kind"], "model_pick")
+                    await pilot.press("1")  # ollama
+                    await _wait_for_pending(app, pilot)
+                    await pilot.press("1")
+                    await pilot.pause()
+
+            self.assertEqual(app.model_selection.current, model.ModelRef("ollama", "glm-4.7-flash"))
+
+    async def test_does_nothing_if_a_prompt_is_already_pending(self):
+        with tempfile.TemporaryDirectory() as root:
+            app = CocoApp(task_description="do a thing", sandbox_root=root, model_name="qwen3:8b")
+            async with app.run_test() as pilot:
+                event = threading.Event()
+                box = {}
+                app._show_direction_prompt("already asking something", event, box)
+                await pilot.pause()
+
+                with patch("coco.tui.model.list_ollama_models") as mock_list:
+                    app.action_switch_model()
+                    await pilot.pause()
+
+                mock_list.assert_not_called()
+                self.assertEqual(app.pending["kind"], "direction")
 
 
 if __name__ == "__main__":
